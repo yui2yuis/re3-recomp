@@ -19,6 +19,12 @@
  * mixer (hle_audio_stream_*, the same path pcrecomp's Bink player uses).
  * Objects keep their state host-side, found by the guest object's VA.
  */
+#ifdef __vita__
+#include <arm_neon.h>
+#include <pthread.h>
+#include <psp2/kernel/cpu.h>
+#include <psp2/kernel/threadmgr.h>
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -43,15 +49,34 @@
 #define MS_E_NOTRUNNING    0x80040403u
 #define VFW_E_NOT_FOUND    0x80040216u
 #define STREAMSTATE_RUN    1
-#define AUDIO_LEAD         0.35                          /* seconds of sound queued ahead of the clock */
+#define AUDIO_LEAD         0.40                          /* seconds of sound queued ahead of the clock */
+#ifdef __vita__
+#define MOVIE_RING_N       6                             /* Core-1 pre-decoded YUV420 frames */
+#define MOVIE_IOBUF_SZ     (256 * 1024)                  /* 256 KB stdio read buffer for ux0: */
+#endif
 
 static int g_trace;
-#define TRACE(...) do { if (g_trace) fprintf(stderr, __VA_ARGS__); } while (0)
+#if !defined(__vita__) || (defined(RE3_VITA_ENABLE_LOG) && RE3_VITA_ENABLE_LOG)
+#define TRACE(...)      do { if (g_trace) fprintf(stderr, __VA_ARGS__); } while (0)
+#define MOVIE_LOG(...)  do { fprintf(stderr, __VA_ARGS__); } while (0)
+#else
+#define TRACE(...)      do { } while (0)
+#define MOVIE_LOG(...)  do { } while (0)
+#endif
+
+#ifdef __vita__
+typedef struct {
+    plm_frame_t frame;
+    uint8_t *y_buf, *cb_buf, *cr_buf;
+    size_t y_cap, c_cap;
+} movie_slot_t;
+#endif
 
 typedef struct movie {
     uint32_t mms, graph, vstream, astream;                /* guest objects */
     plm_t *plm;
     int w, h, has_audio, want_audio;
+    double fps;
     int state;                                           /* STREAMSTATE_STOP / RUN */
     double base;                                         /* stream time (s) when the clock last started */
     double started;                                      /* host clock (s) then */
@@ -61,6 +86,20 @@ typedef struct movie {
     plm_frame_t *pending;                                /* decoded, not yet due */
     int ended;
     uint32_t frames_shown;
+#ifdef __vita__
+    char *io_buf;
+    pthread_t worker;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_prod;                              /* signaled when ring has space or stop */
+    pthread_cond_t cv_cons;                              /* signaled when ring has frame or eof */
+    int worker_active;
+    volatile int worker_stop;
+    int worker_eof;
+    movie_slot_t ring[MOVIE_RING_N];
+    int ring_r, ring_w, ring_cnt;
+    movie_slot_t held;                                   /* current frame checked out by Core 0 */
+    int has_held;
+#endif
 } movie;
 
 /* A guest object -> its movie. Few movies are ever open at once (one, here). */
@@ -117,16 +156,192 @@ static void audio_flush(movie *m) {
     m->stream = -1;
 }
 
+#ifdef __vita__
+static void slot_free(movie_slot_t *s) {
+    free(s->y_buf);  s->y_buf = NULL;  s->y_cap = 0;
+    free(s->cb_buf); s->cb_buf = NULL;
+    free(s->cr_buf); s->cr_buf = NULL; s->c_cap = 0;
+}
+
+static int slot_copy_from(movie_slot_t *dst, const plm_frame_t *src) {
+    size_t y_sz = (size_t)src->y.width  * (size_t)src->y.height;
+    size_t c_sz = (size_t)src->cb.width * (size_t)src->cb.height;
+    if (y_sz > dst->y_cap) {
+        uint8_t *p = (uint8_t *)realloc(dst->y_buf, y_sz);
+        if (!p) return 0;
+        dst->y_buf = p; dst->y_cap = y_sz;
+    }
+    if (c_sz > dst->c_cap) {
+        uint8_t *p1 = (uint8_t *)realloc(dst->cb_buf, c_sz);
+        uint8_t *p2 = (uint8_t *)realloc(dst->cr_buf, c_sz);
+        if (!p1 || !p2) { if (p1) dst->cb_buf = p1; if (p2) dst->cr_buf = p2; return 0; }
+        dst->cb_buf = p1; dst->cr_buf = p2; dst->c_cap = c_sz;
+    }
+    memcpy(dst->y_buf,  src->y.data,  y_sz);
+    memcpy(dst->cb_buf, src->cb.data, c_sz);
+    memcpy(dst->cr_buf, src->cr.data, c_sz);
+    dst->frame = *src;
+    dst->frame.y.data  = dst->y_buf;
+    dst->frame.cb.data = dst->cb_buf;
+    dst->frame.cr.data = dst->cr_buf;
+    return 1;
+}
+
+static void *movie_worker_fn(void *arg) {
+    movie *m = (movie *)arg;
+    /* Pin MPEG-1 video + MP2 audio + SD I/O to Core 1 so Core 0 (render) stays free */
+    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_1);
+    for (;;) {
+        pthread_mutex_lock(&m->mu);
+        if (m->worker_stop) { pthread_mutex_unlock(&m->mu); break; }
+        int running   = (m->state == STREAMSTATE_RUN);
+        int need_vid  = (!m->worker_eof && m->ring_cnt < MOVIE_RING_N);
+        int write_idx = m->ring_w;
+        pthread_mutex_unlock(&m->mu);
+
+        int did_work = 0;
+        if (running) {
+            double prev_a = m->audio_t;
+            audio_fill(m);
+            if (m->audio_t != prev_a) did_work = 1;
+        }
+        if (need_vid) {
+            plm_frame_t *f = plm_decode_video(m->plm);
+            pthread_mutex_lock(&m->mu);
+            if (!m->worker_stop) {
+                if (f) {
+                    if (slot_copy_from(&m->ring[write_idx], f)) {
+                        m->ring_w = (write_idx + 1) % MOVIE_RING_N;
+                        m->ring_cnt++;
+                        pthread_cond_signal(&m->cv_cons);
+                    }
+                } else {
+                    m->worker_eof = 1;
+                    pthread_cond_signal(&m->cv_cons);
+                }
+            }
+            pthread_mutex_unlock(&m->mu);
+            did_work = 1;
+        }
+        if (!did_work) {
+            pthread_mutex_lock(&m->mu);
+            if (!m->worker_stop && (m->worker_eof || m->ring_cnt >= MOVIE_RING_N)) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 8000000L; /* 8 ms audio-top-up cadence */
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+                pthread_cond_timedwait(&m->cv_prod, &m->mu, &ts);
+            }
+            pthread_mutex_unlock(&m->mu);
+        }
+    }
+    return NULL;
+}
+
+static void movie_worker_start(movie *m) {
+    if (!m || !m->plm || m->worker_active) return;
+    m->worker_stop = 0;
+    m->worker_eof = 0;
+    m->ring_r = m->ring_w = m->ring_cnt = 0;
+    m->has_held = 0;
+    if (pthread_create(&m->worker, NULL, movie_worker_fn, m) == 0) {
+        m->worker_active = 1;
+    }
+}
+
+static void movie_worker_stop(movie *m) {
+    if (!m || !m->worker_active) return;
+    pthread_mutex_lock(&m->mu);
+    m->worker_stop = 1;
+    pthread_cond_signal(&m->cv_prod);
+    pthread_cond_signal(&m->cv_cons);
+    pthread_mutex_unlock(&m->mu);
+    pthread_join(m->worker, NULL);
+    m->worker_active = 0;
+    m->ring_r = m->ring_w = m->ring_cnt = 0;
+    m->has_held = 0;
+}
+#endif
+
 static void movie_close(movie *m) {
     if (!m) return;
+#ifdef __vita__
+    movie_worker_stop(m);
+    for (int i = 0; i < MOVIE_RING_N; i++) slot_free(&m->ring[i]);
+    slot_free(&m->held);
+#endif
     audio_flush(m);
     if (m->plm) plm_destroy(m->plm);
     m->plm = NULL;
+#ifdef __vita__
+    free(m->io_buf);
+    m->io_buf = NULL;
+#endif
 }
 
 /* ---- the frame into the game's surface, in its pixel format ---- */
 static int shift_of(uint32_t mask) { int s = 0; if (!mask) return 0; while (!(mask & 1)) mask >>= 1, s++; return s; }
 static int bits_of(uint32_t mask) { int n = 0; while (mask) n += mask & 1, mask >>= 1; return n; }
+
+#ifdef __vita__
+/* Fast ARM NEON BT.601 YUV420 -> 16-bit RGB565 or RGB555/ARGB1555 (8 pixels/iter, zero divisions). */
+static void yuv420_row_to_16_neon(uint16_t *dst, const uint8_t *yp, const uint8_t *cbp, const uint8_t *crp,
+                                  int w, int is555, uint16_t amask) {
+    const int16x8_t c16  = vdupq_n_s16(16);
+    const int16x8_t c128 = vdupq_n_s16(128);
+    const uint16x8_t am  = vdupq_n_u16(amask);
+    int x = 0;
+    for (; x + 8 <= w; x += 8) {
+        uint8x8_t y8 = vld1_u8(yp + x);
+        /* Load 4 Cb and 4 Cr bytes and duplicate each pair via vzip_u8 -> 8 bytes */
+        uint32_t cb4, cr4;
+        memcpy(&cb4, cbp + (x >> 1), 4);
+        memcpy(&cr4, crp + (x >> 1), 4);
+        uint8x8_t cb_raw = vreinterpret_u8_u32(vdup_n_u32(cb4));
+        uint8x8_t cr_raw = vreinterpret_u8_u32(vdup_n_u32(cr4));
+        uint8x8_t cb8 = vzip_u8(cb_raw, cb_raw).val[0];
+        uint8x8_t cr8 = vzip_u8(cr_raw, cr_raw).val[0];
+
+        int16x8_t yv = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y8)), c16);
+        int16x8_t cb = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cb8)), c128);
+        int16x8_t cr = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cr8)), c128);
+
+        int16x8_t y74 = vmulq_n_s16(yv, 74);
+        int16x8_t r16 = vqaddq_s16(y74, vmulq_n_s16(cr, 102));
+        int16x8_t g16 = vqsubq_s16(vqsubq_s16(y74, vmulq_n_s16(cb, 25)), vmulq_n_s16(cr, 52));
+        int16x8_t b16 = vqaddq_s16(y74, vmulq_n_s16(cb, 129));
+
+        uint16x8_t r = vmovl_u8(vqrshrun_n_s16(r16, 6));
+        uint16x8_t g = vmovl_u8(vqrshrun_n_s16(g16, 6));
+        uint16x8_t b = vmovl_u8(vqrshrun_n_s16(b16, 6));
+
+        uint16x8_t px;
+        if (is555) {
+            px = vorrq_u16(vorrq_u16(vshlq_n_u16(vshrq_n_u16(r, 3), 10),
+                                     vshlq_n_u16(vshrq_n_u16(g, 3), 5)),
+                           vorrq_u16(vshrq_n_u16(b, 3), am));
+        } else {
+            px = vorrq_u16(vorrq_u16(vshlq_n_u16(vshrq_n_u16(r, 3), 11),
+                                     vshlq_n_u16(vshrq_n_u16(g, 2), 5)),
+                           vshrq_n_u16(b, 3));
+        }
+        vst1q_u16(dst + x, px);
+    }
+    for (; x < w; x++) {
+        int yv = (int)yp[x] - 16;
+        int cb = (int)cbp[x >> 1] - 128;
+        int cr = (int)crp[x >> 1] - 128;
+        int r = (74 * yv + 102 * cr + 32) >> 6;
+        int g = (74 * yv - 25 * cb - 52 * cr + 32) >> 6;
+        int b = (74 * yv + 129 * cb + 32) >> 6;
+        r = r < 0 ? 0 : r > 255 ? 255 : r;
+        g = g < 0 ? 0 : g > 255 ? 255 : g;
+        b = b < 0 ? 0 : b > 255 ? 255 : b;
+        if (is555) dst[x] = (uint16_t)(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3) | amask);
+        else       dst[x] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+    }
+}
+#endif
 
 static void blit_frame(plm_frame_t *f, uint32_t surface, const int32_t *rect) {
     surf_t *s = hle_dd_surf(surface);
@@ -136,6 +351,72 @@ static void blit_frame(plm_frame_t *f, uint32_t surface, const int32_t *rect) {
     if (x0 + dw > s->w) dw = s->w - x0;
     if (y0 + dh > s->h) dh = s->h - y0;
     if (dw <= 0 || dh <= 0) return;
+
+#ifdef __vita__
+    if (s->bpp == 16 && (s->gmask == 0 || s->gmask == 0x07E0u || s->gmask == 0x03E0u)) {
+        int fw = (int)f->width, fh = (int)f->height;
+        int is555 = (s->gmask == 0x03E0u);
+        uint16_t amask = (uint16_t)s->amask;
+        if (dw == fw && dh == fh) {
+            for (int y = 0; y < fh; y++) {
+                uint16_t *dst = (uint16_t *)(s->px + (size_t)(y0 + y) * (size_t)s->pitch) + x0;
+                const uint8_t *yp  = f->y.data  + (size_t)y * f->y.width;
+                const uint8_t *cbp = f->cb.data + (size_t)(y >> 1) * f->cb.width;
+                const uint8_t *crp = f->cr.data + (size_t)(y >> 1) * f->cr.width;
+                yuv420_row_to_16_neon(dst, yp, cbp, crp, fw, is555, amask);
+            }
+            hle_dd_mark_rect(s, x0, y0, x0 + dw, y0 + dh);
+            return;
+        }
+        /* Convert decoded frame once in NEON, then stretch with 16.16 fixed-point (zero inner divisions) */
+        static uint16_t *tmp16;
+        static size_t cap16;
+        size_t need16 = (size_t)fw * (size_t)fh;
+        if (need16 > cap16) { free(tmp16); tmp16 = (uint16_t *)malloc(need16 * 2); cap16 = tmp16 ? need16 : 0; }
+        if (tmp16) {
+            for (int y = 0; y < fh; y++) {
+                const uint8_t *yp  = f->y.data  + (size_t)y * f->y.width;
+                const uint8_t *cbp = f->cb.data + (size_t)(y >> 1) * f->cb.width;
+                const uint8_t *crp = f->cr.data + (size_t)(y >> 1) * f->cr.width;
+                yuv420_row_to_16_neon(tmp16 + (size_t)y * (size_t)fw, yp, cbp, crp, fw, is555, amask);
+            }
+            uint32_t step_x = ((uint32_t)fw << 16) / (uint32_t)dw;
+            uint32_t step_y = ((uint32_t)fh << 16) / (uint32_t)dh;
+            int prev_sy = -1;
+            uint16_t *prev_dst = NULL;
+            for (int y = 0; y < dh; y++) {
+                int sy = (int)(((uint32_t)y * step_y) >> 16);
+                if (sy >= fh) sy = fh - 1;
+                uint16_t *dst = (uint16_t *)(s->px + (size_t)(y0 + y) * (size_t)s->pitch) + x0;
+                if (sy == prev_sy && prev_dst) {
+                    memcpy(dst, prev_dst, (size_t)dw * 2);
+                    continue;
+                }
+                const uint16_t *src = tmp16 + (size_t)sy * (size_t)fw;
+                if (dw == fw * 2) {
+                    int x = 0;
+                    for (; x + 8 <= fw; x += 8) {
+                        uint16x8_t v = vld1q_u16(src + x);
+                        uint16x8x2_t z = vzipq_u16(v, v);
+                        vst1q_u16(dst + x * 2, z.val[0]);
+                        vst1q_u16(dst + x * 2 + 8, z.val[1]);
+                    }
+                    for (; x < fw; x++) { dst[x * 2] = src[x]; dst[x * 2 + 1] = src[x]; }
+                } else if (dw == fw) {
+                    memcpy(dst, src, (size_t)dw * 2);
+                } else {
+                    uint32_t acc = 0;
+                    for (int x = 0; x < dw; x++, acc += step_x) dst[x] = src[acc >> 16];
+                }
+                prev_sy = sy;
+                prev_dst = dst;
+            }
+            hle_dd_mark_rect(s, x0, y0, x0 + dw, y0 + dh);
+            return;
+        }
+    }
+#endif
+
     static uint8_t *rgba;
     static size_t cap;
     size_t need = (size_t)f->width * f->height * 4;
@@ -181,6 +462,11 @@ static void release_obj(uint32_t self) {
         if (g_obj[i].kind == K_MMS) {                    /* the stream goes, and the movie with it */
             TRACE("[movie] closed after %u frames\n", m->frames_shown);
             movie_close(m);
+#ifdef __vita__
+            pthread_mutex_destroy(&m->mu);
+            pthread_cond_destroy(&m->cv_prod);
+            pthread_cond_destroy(&m->cv_cons);
+#endif
             for (int j = 0; j < MAX_OBJS; j++) {         /* its graph and video stream: only ours hold them now */
                 if (j == i || g_obj[j].m != m) continue;
                 if (g_obj[j].kind == K_GRAPH || g_obj[j].kind == K_VSTREAM) hle_com_free(g_obj[j].obj), memset(&g_obj[j], 0, sizeof g_obj[j]);
@@ -222,10 +508,22 @@ static void mms_SetState(void) {                         /* (this, state) */
     int st = (int)A32(1);
     if (!m) { RET(E_FAIL, 2); return; }
     if (st == STREAMSTATE_RUN && m->state != STREAMSTATE_RUN) {
+#ifdef __vita__
+        pthread_mutex_lock(&m->mu);
+        m->started = now_s(), m->state = STREAMSTATE_RUN;
+        pthread_cond_signal(&m->cv_prod);
+        pthread_mutex_unlock(&m->mu);
+        if (m->stream >= 0) hle_audio_stream_gain(m->stream, m->gain);
+        if (!m->worker_active) movie_worker_start(m);
+#else
         m->started = now_s(), m->state = STREAMSTATE_RUN;
         if (m->stream >= 0) hle_audio_stream_gain(m->stream, m->gain);
         audio_fill(m);
+#endif
     } else if (st != STREAMSTATE_RUN && m->state == STREAMSTATE_RUN) {
+#ifdef __vita__
+        movie_worker_stop(m);
+#endif
         m->base = stream_time(m), m->state = st;
         audio_flush(m);                                  /* queued sound would run on: drop it, decode again from here */
         if (m->plm && m->has_audio) plm_seek(m->plm, m->base, 0), m->pending = NULL, m->audio_t = m->base;
@@ -237,24 +535,40 @@ static void mms_GetTime(void) {                          /* (this, &time) */
     movie *m = M(A32(0));
     if (!A32(1)) { RET(E_POINTER, 2); return; }
     put64(A32(1), m ? stream_time(m) : 0);
+#ifndef __vita__
     if (m) audio_fill(m);
+#endif
     RET(S_OK, 2);
 }
 static void mms_GetDuration(void) {
     movie *m = M(A32(0));
     if (!A32(1)) { RET(E_POINTER, 2); return; }
+#ifdef __vita__
+    int was_active = m && m->worker_active;
+    if (was_active) movie_worker_stop(m);
     put64(A32(1), m && m->plm ? plm_get_duration(m->plm) : 0);
+    if (was_active) movie_worker_start(m);
+#else
+    put64(A32(1), m && m->plm ? plm_get_duration(m->plm) : 0);
+#endif
     RET(S_OK, 2);
 }
 static void mms_Seek(void) {                             /* (this, time lo, time hi) */
     movie *m = M(A32(0));
     double t = (double)(int64_t)((uint64_t)A32(1) | (uint64_t)A32(2) << 32) / 1e7;
     if (!m || !m->plm) { RET(E_FAIL, 3); return; }
+#ifdef __vita__
+    movie_worker_stop(m);
+#endif
     audio_flush(m);
     if (t <= 0) plm_rewind(m->plm); else plm_seek(m->plm, t, 0);
     m->pending = NULL, m->ended = 0, m->base = t, m->started = now_s(), m->audio_t = t;
     TRACE("[movie] seek %.2f s\n", t);
+#ifdef __vita__
+    movie_worker_start(m);
+#else
     audio_fill(m);
+#endif
     RET(S_OK, 3);
 }
 static void mms_NotImpl1(void) { RET(E_NOTIMPL, 2); }
@@ -286,26 +600,50 @@ static void mms_OpenFile(void) {                         /* (this, wide name, fl
     guest[n] = 0;
     if (!m) { RET(E_FAIL, 3); return; }
     if (!hle_host_path(guest, host, sizeof host)) {
-        fprintf(stderr, "[movie] %s: not found\n", guest);
+        MOVIE_LOG("[movie] %s: not found\n", guest);
         RET(VFW_E_NOT_FOUND, 3);
         return;
     }
     movie_close(m);
+#ifdef __vita__
+    /* Use a 256 KB stdio buffer and fast 64 KB header probe (instead of scanning 5 MB + EOF
+     * duration scan!) so movie open takes ~15 ms instead of ~870 ms on Vita's ux0: SD card. */
+    FILE *fh = fopen(host, "rb");
+    if (fh) {
+        m->io_buf = (char *)malloc(MOVIE_IOBUF_SZ);
+        if (m->io_buf) setvbuf(fh, m->io_buf, _IOFBF, MOVIE_IOBUF_SZ);
+        m->plm = plm_create_with_file(fh, TRUE);
+    }
+    int ok = (m->plm != NULL) &&
+             ((plm_probe(m->plm, 64 * 1024) && plm_get_num_video_streams(m->plm)) ||
+              (plm_probe(m->plm, 256 * 1024) && plm_get_num_video_streams(m->plm)));
+    if (!ok) {
+#else
     m->plm = plm_create_with_filename(host);
     if (!m->plm || !plm_probe(m->plm, 5000 * 1024) || !plm_get_num_video_streams(m->plm)) {
-        fprintf(stderr, "[movie] %s: not an MPEG-1 movie pl_mpeg reads\n", guest);
+#endif
+        MOVIE_LOG("[movie] %s: not an MPEG-1 movie pl_mpeg reads\n", guest);
         movie_close(m);
         RET(E_FAIL, 3);
         return;
     }
     m->w = plm_get_width(m->plm), m->h = plm_get_height(m->plm);
+    m->fps = plm_get_framerate(m->plm);
+    if (m->fps <= 0.0) m->fps = 30.0;
     m->has_audio = plm_get_num_audio_streams(m->plm) > 0;
     m->has_audio = m->has_audio && m->want_audio;         /* sound only with an audio stream added */
     plm_set_audio_enabled(m->plm, m->has_audio);
     plm_set_loop(m->plm, 0);
     m->pending = NULL, m->ended = 0, m->base = 0, m->audio_t = 0, m->frames_shown = 0;
-    fprintf(stderr, "[movie] %s: %dx%d, %.2f fps, %s, %.1f s\n", guest, m->w, m->h, plm_get_framerate(m->plm),
-            m->has_audio ? "sound" : "no sound", plm_get_duration(m->plm));
+#ifdef __vita__
+    MOVIE_LOG("[movie] %s: %dx%d, %.2f fps, %s (Core-1 async prefetch)\n", guest, m->w, m->h, m->fps,
+              m->has_audio ? "sound" : "no sound");
+    /* Start Core-1 prefetch immediately so the first 6 frames decode while DirectDraw sets up */
+    movie_worker_start(m);
+#else
+    MOVIE_LOG("[movie] %s: %dx%d, %.2f fps, %s, %.1f s\n", guest, m->w, m->h, m->fps,
+              m->has_audio ? "sound" : "no sound", plm_get_duration(m->plm));
+#endif
     RET(S_OK, 3);
 }
 
@@ -426,7 +764,7 @@ static void vs_CreateSample(void) {                      /* (this, surface, rect
 static void vs_GetTimePerFrame(void) {
     movie *m = M(A32(0));
     if (!A32(1)) { RET(E_POINTER, 2); return; }
-    put64(A32(1), m && m->plm ? 1.0 / plm_get_framerate(m->plm) : 0);
+    put64(A32(1), m && m->fps > 0.0 ? 1.0 / m->fps : 0);
     RET(S_OK, 2);
 }
 static const win32hle_shim k_vstream[] = {
@@ -473,8 +811,60 @@ static void smp_Update(void) {
     if (!m || !m->plm) { RET(E_FAIL, 5); return; }
     if (m->state != STREAMSTATE_RUN) { RET(MS_E_NOTRUNNING, 5); return; }
     if (m->ended) { RET(MS_S_ENDOFSTREAM, 5); return; }
-    double frame = 1.0 / (plm_get_framerate(m->plm) > 0 ? plm_get_framerate(m->plm) : 30.0);
+    double frame = 1.0 / (m->fps > 0.0 ? m->fps : 30.0);
     int dropped = 0;
+#ifdef __vita__
+    if (m->worker_active) {
+        for (;;) {
+            if (!m->has_held) {
+                pthread_mutex_lock(&m->mu);
+                while (m->ring_cnt == 0 && !m->worker_eof && !m->worker_stop) {
+                    hle_block_begin();
+                    pthread_cond_wait(&m->cv_cons, &m->mu);
+                    hle_block_end();
+                }
+                if (m->ring_cnt == 0) {
+                    pthread_mutex_unlock(&m->mu);
+                    break; /* end of stream */
+                }
+                /* Swap buffers with m->held (zero memcpy!) so Core 1 can refill the slot immediately */
+                movie_slot_t tmp = m->held;
+                m->held = m->ring[m->ring_r];
+                m->ring[m->ring_r] = tmp;
+                m->ring_r = (m->ring_r + 1) % MOVIE_RING_N;
+                m->ring_cnt--;
+                m->has_held = 1;
+                pthread_cond_signal(&m->cv_prod);
+                pthread_mutex_unlock(&m->mu);
+            }
+            double due = m->held.frame.time, t = stream_time(m);
+            /* Release 4 ms ahead of PTS so NEON blit + texture upload hit the 30 Hz VBlank cleanly */
+            double target = due - 0.004;
+            if (target > t) {
+                double wait = target - t;
+                if (wait > 0.012) wait = 0.012;
+                hle_block_begin();
+                usleep((useconds_t)(wait * 1e6));
+                hle_block_end();
+                continue;
+            }
+            if (t - due > frame * 1.5 && dropped < 4) {
+                m->has_held = 0;
+                dropped++;
+                continue;
+            }
+            blit_frame(&m->held.frame, g_obj[i].surface, g_obj[i].rect);
+            m->has_held = 0;
+            m->frames_shown++;
+            RET(S_OK, 5);
+            return;
+        }
+        m->ended = 1;
+        TRACE("[movie] end of stream after %u frames, %.2f s\n", m->frames_shown, stream_time(m));
+        RET(MS_S_ENDOFSTREAM, 5);
+        return;
+    }
+#endif
     for (;;) {
         if (!m->pending) m->pending = plm_decode_video(m->plm);
         if (!m->pending) break;                          /* the end */
@@ -526,6 +916,11 @@ static uint32_t create_mms(const uint8_t *iid, uint32_t *out) {
     (void)iid;
     movie *m = calloc(1, sizeof *m);
     if (!m) return E_FAIL;
+#ifdef __vita__
+    pthread_mutex_init(&m->mu, NULL);
+    pthread_cond_init(&m->cv_prod, NULL);
+    pthread_cond_init(&m->cv_cons, NULL);
+#endif
     m->stream = -1, m->gain = 1.0f;
     m->mms = hle_com_new(g_vt_mms, 8);
     m->graph = hle_com_new(g_vt_graph, 8);

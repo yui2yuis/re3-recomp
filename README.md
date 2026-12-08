@@ -1,173 +1,110 @@
-# re3-recomp
+# Resident Evil 3 — PS Vita 정적 재컴파일 포트 (`re3-recomp` / Vita)
 
-Static recompilation of the 1999 PC Resident Evil 3 (GOG release) to native code, as an
-Android app for the AYN Thor with a live tracker on the bottom screen.
+1999년 PC판 **Resident Evil 3: Nemesis (GOG 버전)**를 Win32 x86 정적 재컴파일(`pcrecomp`)과 **`vitaGL` 하드웨어 가속**으로 PlayStation Vita 네이티브 ARMv7 코드로 이식한 비공식 팬 포트입니다.
 
-This repository contains tools and runtime code only. It never contains game code or data:
-everything generated from the user's own game files goes to `gen/` and `out/`, which git
-ignores. Not affiliated with or endorsed by Capcom. Resident Evil is a trademark of Capcom.
-The code here is under the MIT license (LICENSE); it builds on
-[pcrecomp](https://github.com/sp00nznet/pcrecomp) (MIT). You need your own copy of the game.
+> [!IMPORTANT]
+> **AI 지원 개발(Vibe Coding) 안내**
+> 이 PS Vita 포트는 AI 코딩 에이전트를 활용한 **"바이브 코딩(Vibe Coding)"** 방식으로 개발되었습니다. 소스 코드의 대부분은 AI가 작성했으며, 사람(개발자)은 **PS Vita 실기 테스트, 실기 로그 기반 성능 프로파일링, Ghidra 리버스 엔지니어링 방향 설정, 회귀 판단 및 최종 검수**를 직접 주도했습니다.
 
-<p align="center">
-  <img src="docs/images/dual-screen-main-hall.jpg" width="640"
-       alt="The police station's Main Hall on the top screen; on the bottom screen the station map with Jill's position, the room name and items left, her condition and heartbeat, and the equipped assault rifle with its ammo">
-</p>
+> [!WARNING]
+> **저작권 및 에셋 미포함 안내**
+> 이 저장소에는 런타임 소스 코드, 빌드 스크립트, 패치, 도구만 들어 있습니다. 원작 게임 파일·실행 파일(`Bio3_PC.exe`, `ResidentEvil3.exe`)·게임 데이터(`.dat`, `.emd`, `.tim`, `zmovie/` 등)·리프트 C 코드(`gen/`)·빌드된 `.vpk`·로그 파일은 **일절 포함되지 않습니다.** Capcom과 무관하며, *Resident Evil*은 Capcom의 등록 상표입니다.
 
-## Download
+---
 
-[Releases](https://github.com/RetroWave64/re3-recomp/releases) has `re3-recomp-<version>.apk`, "RE3
-(builds on device)": the app without any of the game in it. Install it on an arm64 Android 11+
-device (made for the AYN Thor), then choose your GOG game folder as described in
-[Putting the game on the device](#putting-the-game-on-the-device). The app copies the game
-files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device, once: about
-2.5 minutes each on the Thor. Leave about 2 GB free for setup; afterwards the app takes about 850 MB
-(the game files, and the compiler, kept for rebuilding after an update).
+## 설치 및 배포 안내 (일반 사용자)
 
-## What you get
+**직접 빌드할 필요가 없습니다.**
 
-- The game recompiled to native ARM64 code, running full screen on the Thor's top screen
-  (stretched to 16:9 by default; 4:3 and zoom are options), with its movies and sound.
-- A tracker on the bottom screen that reads the game as it runs:
-  - the map of the current area, with the room you're in, the rooms you've explored and
-    Jill's position; drag, pinch to zoom, double-tap for a full-screen map; buildings with
-    more than one floor (the police station) show the floor you're on
-  - doors drawn like the game's own map: yellow if they open, red if locked
-  - the items still left in each room
-  - Jill's condition (Fine, Caution, Danger, Poison, Virus) with the game's heartbeat
-  - the equipped weapon with its loaded and spare ammo
-  - an explored map kept per save, brought back when you load that save
-- An Items page on the bottom screen (the button at the map's top-left): Jill's slots with
-  the game's own item pictures and counts, and the equipped weapon outlined. Without opening
-  the game's menu:
-  - tap a weapon to equip it, or a healing item to use it
-  - drag one item onto another to combine them: reload a weapon (the mine thrower too),
-    merge ammo, mix herbs, load enhanced rounds, swap grenade launcher rounds
-  - make rounds: drag the reloading tool onto gunpowder (or gunpowder onto grenade rounds);
-    once the game would offer enhanced rounds, the page asks which to make
-  - drag an item onto an empty slot to move it there, or onto one it doesn't combine with
-    to swap the two; the Sort button (beside full-screen) puts weapons first, then ammo,
-    healing items, gunpowder and the reloading tool, then everything else
-  - long-press a slot to see the item's name
-  - it works while Jill is free to move (not while aiming, or with the game's own menu or
-    map open) and follows the game's own rules: the slot flashes green when it's done, or
-    says why not ("Full", "Not now", ...)
-- The Mercenaries (Operation Mad Jackal, `RE3_MERCE.exe`) too, with the same tracker.
-- A start screen: Resident Evil 3 or The Mercenaries, and the picture size: 640x480 (the
-  default: about a third of the work of 1024x768, so the Thor runs cooler and holds 30 fps in
-  busy scenes) or 1024x768 (sharper models and text). It is the game's own setting in
-  `bio3.ini`, written before each start.
-- Setup on the device from your own GOG folder: no PC tools needed.
-- Soft reset: hold Select + Start for 2 s.
+1. **[GitHub Releases](../../releases)** 페이지에서 미리 빌드된 **`re3_vita.vpk`**(로그 비활성화 릴리스 빌드)를 내려받아 VitaShell로 설치합니다.
+2. 본인이 소유한 **GOG PC판 Resident Evil 3** 파일을 **`ux0:data/re3/`**에 복사합니다.
+3. LiveArea에서 실행합니다.
 
-## Screenshots
+Git 저장소에는 바이너리 VPK가 커밋되지 않으며, 배포용 VPK는 Releases 페이지에만 첨부됩니다. VPK 안에도 게임 데이터·게임 코드는 들어 있지 않습니다.
 
-<table>
-  <tr>
-    <td><img src="docs/images/dual-screen-backyard.jpg"
-             alt="A fight in the Private Backyard with the shotgun; the backyard map and shotgun ammo below"></td>
-    <td><img src="docs/images/dual-screen-cable-car.jpg"
-             alt="A zombie dog at the burning barricade in the Cable Car Area; the area map and handgun ammo below"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/images/dual-screen-alley.jpg"
-             alt="An alley off Business Main Street; the map below shows yellow and red doors and a save room"></td>
-    <td><img src="docs/images/dual-screen-main-street.jpg"
-             alt="Business Main Street with a wrecked police car; the street map below"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/images/dual-screen-items.jpg"
-             alt="The Items page on the bottom screen: Jill's ten slots with item pictures and counts, the equipped assault rifle outlined"></td>
-    <td><img src="docs/images/dual-screen-items-drag.jpg"
-             alt="A first aid spray being dragged onto the first aid box on the Items page, the box outlined where it would drop"></td>
-  </tr>
-</table>
+---
 
-Status and plan: [docs/feasibility.md](docs/feasibility.md).
+## 주요 특징
 
-## Putting the game on the device
+- **순정 클럭 30 FPS**: 오버클럭 호출 없이 기본 클럭(333 MHz ARM / 111 MHz GPU)에서 동작. 실기 측정 3D 평균 **28.5 FPS**, 25 FPS 이상 **93%**, 동영상 **30 FPS 고정**.
+- **하드웨어 4× MSAA**, `GL_SCISSOR_TEST` 기반 4:3 필러박스(`726×544`, `x=117`).
+- **`vitaGL` 2D/3D 파이프라인**: XYZRHW 삼각형 배칭, 16× `256×256` 타일 텍스처 캐싱, 1-패스 감산 블렌딩.
+- **네이티브 ARMv7/NEON 핫스팟 60개** (`-Wl,--wrap=sub_*`): GTE, OT, JPEG(`libturbojpeg`), ROFS·CRC32, VFP 나눗셈.
+- **듀얼코어 오디오/동영상**: `pl_mpeg` Core 1 프리페치, MS-ADPCM `ssat` + Core 1 병렬 + LRU 캐시, ROFS 1 MB LRU 리드어헤드.
 
-Copy your GOG Resident Evil 3 folder (the one with ResidentEvil3.exe and Rofs1-15.dat) to the
-device, for example to `Download/RE3`, then open the app and choose that folder. The app checks
-the exe is the GOG build this APK was made from, copies the game (and RE3_MERCE.exe, for The
-Mercenaries) into its own folder and builds the tracker's maps. An app set up before The
-Mercenaries was added gets it with "Set up again" on the start screen. The copy in Download can be deleted afterwards. The Steam release is not
-supported: its exe is DRM-wrapped.
+---
 
-## Building the APK
+## `ux0:data/re3/` 폴더 구조
 
-There are two ways to build it. Everything below runs on a Windows PC in Git Bash (Git for
-Windows).
+```text
+ux0:data/re3/
+├── ResidentEvil3.exe    (또는 Bio3_PC.exe)
+├── Rofs1.dat ... Rofs15.dat
+├── bio3.ini             (없으면 자동 생성)
+├── zmovie/              (*.dat 동영상)
+└── saves/               (없으면 자동 생성)
+```
 
-- **With the game in it** (steps 1-4): the APK holds the game's code, recompiled from your
-  exe, so it is for your own devices only. The outputs (`gen/`, `out/`, `build/`, the APK)
-  stay on your PC.
-- **Without the game** (`sh tools/build_ondevice.sh`, after step 1): `build/re3-recomp-<version>.apk`,
-  "RE3 (builds on device)", holds the runtime, the tracker and a toolchain (pcrecomp's lifter
-  on Python, clang and lld for Android) but none of the game. At setup it recompiles the
-  user's own ResidentEvil3.exe and RE3_MERCE.exe on the device: about 2.5 minutes each on the
-  Thor, once. The script downloads the pinned Termux packages it packs (about 75 MB) into
-  `build/termux` the first time. This APK can be shared: it is the one in the releases.
+---
 
-1. Tools, in a `dev-tools` folder in your home folder (or set `DEV_TOOLS`; each can also be
-   set on its own, see the top of `tools/build_android.sh`):
-   - [pcrecomp](https://github.com/sp00nznet/pcrecomp) cloned as `pcrecomp` (tested at
-     `c15bbe6`; the fixes in `patches/` are applied to it by the build)
-   - the Android SDK as `android-sdk`, with an NDK (tested: 29) and CMake (3.31) from its
-     sdkmanager
-   - [SDL2](https://github.com/libsdl-org/SDL/releases) 2.32.10 source as `SDL2/SDL2-2.32.10`
-   - [pl_mpeg](https://github.com/phoboslab/pl_mpeg) as `pl_mpeg`
-   - a JDK 17 and Gradle 9
-   - Python 3; in this folder: `python -m venv .venv` then
-     `.venv/Scripts/pip install capstone pefile`
-2. Recompile your exe (about a minute), and The Mercenaries' with `--merce`:
-   `.venv/Scripts/python.exe tools/lift.py "C:/Program Files/GOG Galaxy/Games/Resident Evil 3"`
-   `.venv/Scripts/python.exe tools/lift.py --merce "C:/Program Files/GOG Galaxy/Games/Resident Evil 3"`
-3. Build the native libraries: `sh tools/build_android.sh` (set `GAME_DIR` if your game is
-   somewhere else; the launcher icon comes from it). It makes `libmerce.so` too when
-   `gen/merce` is there.
-4. Package: in `android/`, with `JAVA_HOME` and `ANDROID_HOME` set, `gradle assembleDebug`.
-   The APK is `android/app/build/outputs/apk/debug/app-debug.apk`; install it with
-   `adb install -r`, then set the game up as above.
+## PS Vita 조작법
 
-Don't share the APK made with the game in it, or anything else in `gen/`, `out/` or `build/`:
-they contain the game. Only `build/re3-recomp-<version>.apk` can be shared.
+| PS Vita 입력 | 키보드 | 기능 |
+| :--- | :---: | :--- |
+| 십자키 / 왼쪽 스틱 | 방향키 | 이동 / 회전 |
+| × | `Space` | 조사 / 결정 / 사격 |
+| ○ / △ | `Z` | 달리기 / 취소 |
+| □ | `V` | 보조 동작 |
+| L / L2 | `B` | 조준 대상 전환 |
+| R / R2 | `S` | 무기 조준 |
+| Select | `M` | 지도 |
+| Start | `X` | 상태창 / 스킵 |
+| 오른쪽 스틱 / R3 | `Q` | 옵션 |
 
-## Fixes
+- **`Select + L`**: 화면 비율 순환 (`4:3` → `16:9 stretch` → `zoom`)
+- `ux0:data/re3/re3.env`: `RE3_ASPECT=stretch|zoom`, `RE3_KEEP_INI=1`, `RE3_PADMAP=<VK 16개>`
 
-- Nemesis broke when he first attacked: one of the enemy handlers is only reached through a
-  table in the game's data and was never recompiled. It and two more found the same way are
-  now (`tools/lift.py` seeds them; `patches/pcrecomp-0005`).
-- Police station 2F: the tracker drew both floors over each other, hiding 2F. It now shows
-  the floor you're on (also a three-floor area later in the game).
-- Room 200 (and 700): no position dot, and a huge stray block drawn as the room; the dot's
-  position is now fitted from the room's doors and the block left out.
-- Door markers no longer spill out of the map onto the health panel.
-- The renderer draws in software: it now takes a faster path for every pixel and only uses
-  the phone's faster cores (the Thor's three small ones draw 7-10 times slower and held frames
-  up), about 20% less CPU at 1024x768 with the same picture (`patches/pcrecomp-0002`).
+---
 
-The tracker's map is made again on the device after an update when its format changed.
+## 소스에서 빌드하기 (WSL + VitaSDK)
 
-## Known issues
+이 저장소(`re3-recomp/`)는 상위 작업 폴더에 `deps/`와 `re3/`(게임 파일)가 있다고 가정합니다.
 
-- Not yet played through to the end: fire and explosion scenes, the item box, some later
-  movies (ins01-09, endings) and a long session with many saves need more testing.
-- Items page: the "Mines out" message and the guard during cutscenes are untested.
-- The Mercenaries: one run played (title, a stage, the result screen); the tracker's Items
-  page actions in it are untested.
-- Only the GOG release, and only arm64 Android 11 or newer; laid out for the AYN Thor's two
-  screens and tested only on it. On a phone with one screen the game should run without the
-  tracker, but that is untested.
+```bash
+# 상위 작업 폴더 기준
+mkdir -p deps
+git clone https://github.com/sp00nznet/pcrecomp.git deps/pcrecomp
+git -C deps/pcrecomp checkout c15bbe6
+git -C deps/pcrecomp apply ../../re3-recomp/patches/pcrecomp-vita-all.patch
+git clone https://github.com/phoboslab/pl_mpeg.git deps/pl_mpeg
 
-If something breaks, `Android/data/com.re3thor.game.ondevice/files/re3.log` (`merce.log` for
-The Mercenaries; `com.re3thor.game` instead if you built the APK with the game in it) on the
-device says what the game was doing; lines starting `ICALL: unresolved VA` mean code that
-still needs seeding. Setup problems are in `re3build.log` and `mercebuild.log` in the same
-folder.
+# 본인 게임 실행 파일 리프트 (gen/ 은 git-ignored)
+(cd re3-recomp && python3 tools/lift.py ../re3 ../deps/pcrecomp)
 
-## Contributing
+# 릴리스 VPK (RE3_VITA_ENABLE_LOG=0 기본값) → ../re3_vita.vpk
+sed -i 's/\r$//' re3-recomp/vita/build_vita.sh
+./re3-recomp/vita/build_vita.sh
 
-Bug reports, fixes and testing on other devices are welcome: see
-[CONTRIBUTING.md](CONTRIBUTING.md), including the one rule (nothing from the game in issues
-or pull requests).
+# (선택) 실기 프로파일링 로그 빌드
+RE3_VITA_ENABLE_LOG=1 ./re3-recomp/vita/build_vita.sh
+```
+
+---
+
+## AI 에이전트용 포팅 템플릿 (`vita_pcrecomp_template/`)
+
+이 포트에서 실기 검증된 게임 독립적 런타임(`vitaGL` DirectDraw/D3D6 프레젠터, VFP 나눗셈, Core 1 `pl_mpeg`/MS-ADPCM 워커, 4:3 터치→마우스 매핑, 빌드 템플릿)과 최적화 절차를 정리했습니다. 다른 Win32 PC 게임(예: *창세기전 외전: 템페스트*)을 AI 코딩 에이전트와 함께 PS Vita로 이식할 때 [AGENT_PORTING_SPEC.md](vita_pcrecomp_template/AGENT_PORTING_SPEC.md)를 참고하세요.
+
+---
+
+## 크레딧 및 참고 프로젝트
+
+- **[sp00nznet/pcrecomp](https://github.com/sp00nznet/pcrecomp)** — Win32 x86 정적 재컴파일 툴체인 및 `win32hle` 런타임
+- **[Rinnegatamante/vitaGL](https://github.com/Rinnegatamante/vitaGL)** — PS Vita 하드웨어 OpenGL 래퍼
+- **[vitasdk](https://github.com/vitasdk)** — PS Vita 오픈소스 툴체인
+- **[phoboslab/pl_mpeg](https://github.com/phoboslab/pl_mpeg)** — 싱글 헤더 MPEG-1 디코더
+- **[Rinnegatamante/recvx_vita](https://github.com/Rinnegatamante/recvx_vita)** — PS Vita 이식 구조 참고
+- **[CTR-tools/CTR-ModSDK](https://github.com/CTR-tools/CTR-ModSDK)** — PS1 OT / 텍스처 캐싱 / 배칭 패턴 참고
+- **[RetroWave64/re3-recomp](https://github.com/RetroWave64/re3-recomp)** — 원본 PC판 RE3 정적 재컴파일 프로젝트 (Android/AYN Thor 포트, MIT)
+
+코드는 MIT 라이선스(`LICENSE`)를 따릅니다.

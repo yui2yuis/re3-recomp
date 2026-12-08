@@ -1,11 +1,79 @@
-# Anything produced from the user's game files: never committed or shared.
+# ==============================================================================
+# Strict Exclusion of Original Resident Evil 3 Game Assets & Binaries
+# ZERO copyrighted game data, lifted game C files, executables, or builds
+# ==============================================================================
+
+# Generated C code lifted from user's Bio3_PC.exe / ResidentEvil3.exe
+lifted/
 gen/
 out/
-# Build output
+
+# Build artifacts & PS Vita / Android packages
 build/
+*.vpk
+*.self
+*.velf
+*.elf
+*.sfo
+*.apk
+*.aab
 *.o
 *.obj
+*.a
+*.so
+*.d
+*.map
+
+# User-supplied game directories & copyrighted data
+re3/
+data/
+zmovie/
+saves/
+dump_0000/
+
+# Original game executables, configs & data extensions
+Bio3_PC.exe
+ResidentEvil3.exe
+RE3_MERCE.exe
+bio3.ini
+regist.txt
+*.exe
+*.dll
+*.dat
+*.bin
+*.emd
+*.pld
+*.tim
+*.pix
+*.adt
+*.rofs
+*.snd
+*.bgm
+*.wav
+*.mp3
+*.mpg
+*.mpeg
+*.ico
+*.pak
+*.iso
+
+# Logs & user environment overrides
+*.log
+re3.env
+
+# Ghidra project files
+*.gpr
+*.rep/
+*.lock
+*.lock~
+
+# Python / Gradle / IDE / OS scratch
 __pycache__/
+*.pyc
 .venv/
 local.properties
 .gradle/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,2668 @@
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index 6ca0a2b..86002ae 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -148,7 +148,12 @@ extern const uint32_t recomp_dispatch_count;
+ #define RECOMP_X87_FLUSH() ((void)0)
+ #define RECOMP_X87_CLEAR() ((void)0)
+ #endif
+-#define RECOMP_REGS_LOCALS uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp; RECOMP_X87_LOCALS
++#ifdef RECOMP_LOCAL_MEMBASE
++#define RECOMP_MEMBASE_LOCAL const ptrdiff_t _l_mem_base = g_mem_base;
++#else
++#define RECOMP_MEMBASE_LOCAL
++#endif
++#define RECOMP_REGS_LOCALS uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp; RECOMP_MEMBASE_LOCAL RECOMP_X87_LOCALS
+ /* the registers back to the globals: RECOMP_REGS_OUT also hands over the x87 values (every exit and call) */
+ #define RECOMP_REGS_OUT_ONLY() (g_eax = l_eax, g_ecx = l_ecx, g_edx = l_edx, g_ebx = l_ebx, g_esp = l_esp, g_esi = l_esi, g_edi = l_edi, g_ebp = l_ebp)
+ #define RECOMP_REGS_OUT() (RECOMP_X87_FLUSH(), RECOMP_REGS_OUT_ONLY())
+@@ -222,15 +227,23 @@ extern RECOMP_HOSTDATA ptrdiff_t g_mem_base;
+ #ifdef RECOMP_FLAT_MEMORY
+ /* Guest VAs ARE host addresses (a 32-bit host mapping each module at its own
+  * base): nothing to add, and no global to reload on every access. */
+-#define ADDR(va)     ((uintptr_t)(uint32_t)(va))
++#define ADDR_GLOBAL(va) ((uintptr_t)(uint32_t)(va))
++#define ADDR(va)        ((uintptr_t)(uint32_t)(va))
+ #elif defined(RECOMP_MEM_BASE)
+ /* The guest's memory at a host address fixed when built (a 64-bit host; the
+  * host maps it there and sets g_mem_base to match): a constant to add, where
+  * g_mem_base would be reloaded after every store the compiler cannot prove
+  * misses it. */
+-#define ADDR(va)     ((uintptr_t)(uint32_t)(va) + (uintptr_t)(RECOMP_MEM_BASE))
++#define ADDR_GLOBAL(va) ((uintptr_t)(uint32_t)(va) + (uintptr_t)(RECOMP_MEM_BASE))
++#define ADDR(va)        ((uintptr_t)(uint32_t)(va) + (uintptr_t)(RECOMP_MEM_BASE))
++#elif defined(RECOMP_GENERATED_CODE) && defined(RECOMP_LOCAL_REGS) && defined(RECOMP_LOCAL_MEMBASE)
++/* Local cached g_mem_base: set once at startup, never changes, cannot alias
++ * any guest store so the compiler keeps it in a register across the function. */
++#define ADDR_GLOBAL(va) ((uintptr_t)(uint32_t)(va) + g_mem_base)
++#define ADDR(va)        ((uintptr_t)(uint32_t)(va) + _l_mem_base)
+ #else
+-#define ADDR(va)     ((uintptr_t)(uint32_t)(va) + g_mem_base)
++#define ADDR_GLOBAL(va) ((uintptr_t)(uint32_t)(va) + g_mem_base)
++#define ADDR(va)        ((uintptr_t)(uint32_t)(va) + g_mem_base)
+ #endif
+ 
+ /* Thread-relative segment bases. In Win32, fs: points at the TIB/TEB; gs is
+@@ -325,12 +338,12 @@ static inline void recomp_rep_movs(uint32_t edi, uint32_t esi, uint32_t n, uint3
+     if (edi - 0xA0000u < 0x10000u && recomp_vga_movs(edi, esi, n, esz, df)) return;
+ #endif
+     if (df > 0 ? edi - esi >= b : esi - edi >= b) {
+-        if (df > 0) memmove((void*)ADDR(edi), (void*)ADDR(esi), b);
+-        else memmove((void*)ADDR(edi - b + esz), (void*)ADDR(esi - b + esz), b);
++        if (df > 0) memmove((void*)ADDR_GLOBAL(edi), (void*)ADDR_GLOBAL(esi), b);
++        else memmove((void*)ADDR_GLOBAL(edi - b + esz), (void*)ADDR_GLOBAL(esi - b + esz), b);
+         return;
+     }
+     for (uint32_t i = 0; i < n; i++, edi += df * esz, esi += df * esz)
+-        memcpy((void*)ADDR(edi), (void*)ADDR(esi), esz);
++        memcpy((void*)ADDR_GLOBAL(edi), (void*)ADDR_GLOBAL(esi), esz);
+ }
+ 
+ /* ============================================================
+@@ -388,19 +401,23 @@ static inline uint32_t _pop32(uint32_t* sp) {
+ } while(0)
+ 
+ static inline uint16_t _pop16(uint32_t *sp) {
+-    uint16_t v = MEM16(*sp);
++    uint16_t v = (*(volatile uint16_t *)ADDR_GLOBAL(*sp));
+     *sp += 2;
+     return v;
+ }
++#ifdef _MSC_VER
+ #define POP16_VAL(sp) _pop16(&(sp))
++#else
++#define POP16_VAL(sp) ({ uint16_t _v = MEM16(sp); (sp) += 2; _v; })
++#endif
+ 
+ /* The same through ss's base, in a function LIFT32_W9X sees load ss: kernel32's
+  * 16->32 dispatcher (0xBFF71903) pushes on the 16-bit caller's stack before it
+  * switches to its flat one, and pops there after its lss back. */
+ #define PUSH32_SS(sp, val) do { uint32_t _pv = (uint32_t)(val); (sp) -= 4; MEM32(SS_BASE + (sp)) = _pv; } while(0)
+ #define PUSH16_SS(sp, val) do { uint16_t _pv = (uint16_t)(val); (sp) -= 2; MEM16(SS_BASE + (sp)) = _pv; } while(0)
+-static inline uint32_t _pop32_ss(uint32_t *sp) { uint32_t v = MEM32(SS_BASE + *sp); *sp += 4; return v; }
+-static inline uint16_t _pop16_ss(uint32_t *sp) { uint16_t v = MEM16(SS_BASE + *sp); *sp += 2; return v; }
++static inline uint32_t _pop32_ss(uint32_t *sp) { uint32_t v = (*(volatile uint32_t *)ADDR_GLOBAL(SS_BASE + *sp)); *sp += 4; return v; }
++static inline uint16_t _pop16_ss(uint32_t *sp) { uint16_t v = (*(volatile uint16_t *)ADDR_GLOBAL(SS_BASE + *sp)); *sp += 2; return v; }
+ #define POP32_SS_VAL(sp) _pop32_ss(&(sp))
+ #define POP16_SS_VAL(sp) _pop16_ss(&(sp))
+ #define POP32_SS(sp, dest) do { (dest) = POP32_SS_VAL(sp); } while(0)
+@@ -1007,8 +1024,8 @@ typedef union {
+ extern RECOMP_HOSTDATA xmm_t    g_xmm[8];
+ extern RECOMP_HOSTDATA uint32_t g_mxcsr;
+ 
+-static inline xmm_t xmm_ld(uint32_t a) { xmm_t v; memcpy(&v, (const void*)ADDR(a), 16); return v; }
+-static inline void  xmm_st(uint32_t a, xmm_t v) { memcpy((void*)ADDR(a), &v, 16); }
++static inline xmm_t xmm_ld(uint32_t a) { xmm_t v; memcpy(&v, (const void*)ADDR_GLOBAL(a), 16); return v; }
++static inline void  xmm_st(uint32_t a, xmm_t v) { memcpy((void*)ADDR_GLOBAL(a), &v, 16); }
+ static inline float    sse_f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+ static inline uint32_t sse_u32(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+ static inline double   sse_f64(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+diff --git a/runtime/win32hle/d3d.c b/runtime/win32hle/d3d.c
+index 57c65bb..506f34b 100644
+--- a/runtime/win32hle/d3d.c
++++ b/runtime/win32hle/d3d.c
+@@ -16,6 +16,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifdef __vita__
++#include <psp2/kernel/processmgr.h>
++#endif
+ #include "win32hle.h"
+ #include "ddraw_int.h"
+ #include "d3d_raster.h"
+@@ -55,6 +58,8 @@ typedef struct {
+     float world[16], view[16], proj[16];
+     int scene;
+     uint32_t prims, tris;
++    rstate_t cached_st;
++    int state_dirty;
+ } d3ddev_t;
+ typedef struct {
+     uint32_t self, device;
+@@ -188,6 +193,7 @@ static void dev_reset(d3ddev_t *d) {
+         d->tss[s][16] = d->tss[s][17] = d->tss[s][18] = 1;   /* MAG/MIN point, MIP none */
+     }
+     identity(d->world), identity(d->view), identity(d->proj);
++    d->state_dirty = 1;
+ }
+ static void d3_CreateDevice(void) {                      /* (this, guid, surface, &device, outer) */
+     d3ddev_t *d = (d3ddev_t *)hle_alloc(sizeof *d);
+@@ -358,6 +364,7 @@ static void vp_SetViewport2(void) {
+     v->cx = fl(MEM32(p + 20)), v->cy = fl(MEM32(p + 24)), v->cw = fl(MEM32(p + 28)), v->ch = fl(MEM32(p + 32));
+     v->minz = fl(MEM32(p + 36)), v->maxz = fl(MEM32(p + 40));
+     if (v->maxz <= v->minz) v->minz = 0, v->maxz = 1;
++    if (v->device) DEV(v->device)->state_dirty = 1;
+     T("SetViewport2 %d,%d %dx%d z %.2f..%.2f\n", v->x, v->y, v->w, v->h, v->minz, v->maxz);
+     RET(D3D_OK, 2);
+ }
+@@ -368,6 +375,7 @@ static void vp_SetViewport(void) {                       /* D3DVIEWPORT: the old
+     v->cx = -1, v->cy = 1, v->cw = 2, v->ch = 2;
+     v->minz = fl(MEM32(p + 36)), v->maxz = fl(MEM32(p + 40));
+     if (v->maxz <= v->minz) v->minz = 0, v->maxz = 1;
++    if (v->device) DEV(v->device)->state_dirty = 1;
+     RET(D3D_OK, 2);
+ }
+ static void vp_GetViewport(void) { vp_GetViewport2(); }
+@@ -444,10 +452,10 @@ static void dv_AddViewport(void) {
+     vp_t *v = VP(A32(1));
+     v->device = A32(0);
+     MEM32(A32(1) + 4)++;
+-    if (!DEV(A32(0))->viewport) DEV(A32(0))->viewport = A32(1);
++    if (!DEV(A32(0))->viewport) { DEV(A32(0))->viewport = A32(1); DEV(A32(0))->state_dirty = 1; }
+     RET(D3D_OK, 2);
+ }
+-static void dv_DeleteViewport(void) { if (DEV(A32(0))->viewport == A32(1)) DEV(A32(0))->viewport = 0; RET(D3D_OK, 2); }
++static void dv_DeleteViewport(void) { if (DEV(A32(0))->viewport == A32(1)) { DEV(A32(0))->viewport = 0; DEV(A32(0))->state_dirty = 1; } RET(D3D_OK, 2); }
+ static void dv_NextViewport(void) { if (A32(2)) MEM32(A32(2)) = 0; RET(D3DERR_NOTFOUND, 4); }
+ static void dv_EnumTextureFormats(void) {                /* (this, callback, ctx) */
+     static const uint32_t f[][6] = {
+@@ -478,8 +486,31 @@ static void dv_EndScene(void) {
+         frames++;
+         if (!t0) t0 = now, tris0 = d->tris;
+         else if (now - t0 >= 5000) {
+-            fprintf(stderr, "[d3d] %.1f scenes/s, %u triangles a scene\n", frames * 1000.0 / (now - t0),
+-                    frames ? (d->tris - tris0) / frames : 0);
++            extern double g_prof_tex_ms, g_prof_flush_ms;
++            extern unsigned g_prof_tex_n, g_prof_flush_n;
++            fprintf(stderr, "[d3d] %.1f scenes/s, %u triangles a scene; a scene: %.1f ms remaking %.2f textures, %.1f ms drawing in %.1f flushes\n",
++                    frames * 1000.0 / (now - t0), frames ? (d->tris - tris0) / frames : 0,
++                    g_prof_tex_ms / frames, (double)g_prof_tex_n / frames, g_prof_flush_ms / frames, (double)g_prof_flush_n / frames);
++            extern unsigned long long g_prof_px_fast, g_prof_px_slow[64];
++            unsigned long long slow = 0;
++            int top[3] = { -1, -1, -1 };
++            for (int i = 0; i < 64; i++) {
++                slow += g_prof_px_slow[i];
++                for (int j = 0; j < 3; j++)
++                    if (top[j] < 0 || g_prof_px_slow[i] > g_prof_px_slow[top[j]]) {
++                        for (int k = 2; k > j; k--) top[k] = top[k - 1];
++                        top[j] = i;
++                        break;
++                    }
++            }
++            fprintf(stderr, "[d3d] pixels a scene: %.0f fast, %.0f slow (why: 1 target; most: %d %.0f%%, %d %.0f%%, %d %.0f%%)\n",
++                    (double)g_prof_px_fast / frames, (double)slow / frames,
++                    top[0], slow ? 100.0 * (double)g_prof_px_slow[top[0]] / (double)slow : 0,
++                    top[1], slow ? 100.0 * (double)g_prof_px_slow[top[1]] / (double)slow : 0,
++                    top[2], slow ? 100.0 * (double)g_prof_px_slow[top[2]] / (double)slow : 0);
++            g_prof_px_fast = 0;
++            memset(g_prof_px_slow, 0, sizeof g_prof_px_slow);
++            g_prof_tex_ms = g_prof_flush_ms = 0, g_prof_tex_n = g_prof_flush_n = 0;
+             t0 = now, frames = 0, tris0 = d->tris;
+         }
+     }
+@@ -488,7 +519,7 @@ static void dv_EndScene(void) {
+     RET(D3D_OK, 1);
+ }
+ static void dv_GetDirect3D(void) { MEM32(A32(1)) = g_d3d; MEM32(g_d3d + 4)++; RET(D3D_OK, 2); }
+-static void dv_SetCurrentViewport(void) { DEV(A32(0))->viewport = A32(1); if (A32(1)) VP(A32(1))->device = A32(0); RET(D3D_OK, 2); }
++static void dv_SetCurrentViewport(void) { DEV(A32(0))->viewport = A32(1); DEV(A32(0))->state_dirty = 1; if (A32(1)) VP(A32(1))->device = A32(0); RET(D3D_OK, 2); }
+ static void dv_GetCurrentViewport(void) {
+     uint32_t v = DEV(A32(0))->viewport;
+     MEM32(A32(1)) = v;
+@@ -500,6 +531,7 @@ static void dv_SetRenderTarget(void) {
+     flush();
+     if (A32(1)) MEM32(A32(1) + 4)++;
+     d->target = A32(1);
++    d->state_dirty = 1;
+     RET(D3D_OK, 3);
+ }
+ static void dv_GetRenderTarget(void) { uint32_t t = DEV(A32(0))->target; MEM32(A32(1)) = t; if (t) MEM32(t + 4)++; RET(D3D_OK, 2); }
+@@ -507,10 +539,14 @@ static void dv_GetRenderState(void) { uint32_t s = A32(1); MEM32(A32(2)) = s < N
+ static void dv_SetRenderState(void) {
+     d3ddev_t *d = DEV(A32(0));
+     uint32_t s = A32(1), v = A32(2);
+-    if (s < NRS) d->rs[s] = v;
+-    if (s == 1) d->tex[0] = v;                           /* TEXTUREHANDLE: the texture object */
++    if (s < NRS) {
++        if (d->rs[s] != v) d->state_dirty = 1;
++        d->rs[s] = v;
++    }
++    if (s == 1) { if (d->tex[0] != v) d->state_dirty = 1; d->tex[0] = v; } /* TEXTUREHANDLE: the texture object */
+     if (s == 21) {                                       /* TEXTUREMAPBLEND, as stage 0's operations */
+         uint32_t *t = d->tss[0];
++        d->state_dirty = 1;
+         switch (v) {
+         case 1: case 7: t[1] = 2, t[2] = 2, t[4] = 2, t[5] = 2; break;          /* DECAL, COPY */
+         case 2: t[1] = 4, t[2] = 2, t[3] = 0, t[4] = 2, t[5] = 2; break;       /* MODULATE */
+@@ -554,7 +590,10 @@ static void dv_GetTexture(void) {
+     RET(D3D_OK, 3);
+ }
+ static void dv_SetTexture(void) {
+-    if (A32(1) < 2) DEV(A32(0))->tex[A32(1)] = A32(2);
++    if (A32(1) < 2) {
++        d3ddev_t *d = DEV(A32(0));
++        if (d->tex[A32(1)] != A32(2)) { d->tex[A32(1)] = A32(2); d->state_dirty = 1; }
++    }
+     RET(D3D_OK, 3);
+ }
+ static void dv_GetTextureStageState(void) {
+@@ -564,7 +603,10 @@ static void dv_GetTextureStageState(void) {
+ }
+ static void dv_SetTextureStageState(void) {
+     uint32_t st = A32(1), ty = A32(2);
+-    if (st < 2 && ty < NTSS) DEV(A32(0))->tss[st][ty] = A32(3);
++    if (st < 2 && ty < NTSS) {
++        d3ddev_t *d = DEV(A32(0));
++        if (d->tss[st][ty] != A32(3)) { d->tss[st][ty] = A32(3); if (st == 0) d->state_dirty = 1; }
++    }
+     RET(D3D_OK, 4);
+ }
+ static void dv_ValidateDevice(void) { if (A32(1)) MEM32(A32(1)) = 1; RET(D3D_OK, 2); }
+@@ -592,10 +634,11 @@ static void state_of(d3ddev_t *d, rstate_t *st) {
+     st->zenable = rs[7] != 0, st->zwrite = rs[14] != 0, st->zfunc = (int)rs[23];
+     st->alphatest = rs[15] != 0, st->alphafunc = (int)rs[25], st->alpharef = (float)(rs[24] & 0xFF);
+     st->blend = rs[27] != 0, st->srcblend = (int)rs[19], st->dstblend = (int)rs[20];
++    st->blendop = (rs[171] == 3u) ? 1 : 0; /* D3DBLENDOP_REVSUBTRACT */
+     st->colorkey = rs[41] != 0;
+     st->fog = rs[28] != 0;
+-    st->fog_r = (float)((rs[34] >> 16) & 0xFF) / 255.f, st->fog_g = (float)((rs[34] >> 8) & 0xFF) / 255.f;
+-    st->fog_b = (float)(rs[34] & 0xFF) / 255.f;
++    st->fog_r = (float)((rs[34] >> 16) & 0xFF) * (1.0f / 255.f), st->fog_g = (float)((rs[34] >> 8) & 0xFF) * (1.0f / 255.f);
++    st->fog_b = (float)(rs[34] & 0xFF) * (1.0f / 255.f);
+     st->specular = rs[29] != 0;
+     st->flat = rs[9] == 1;
+     st->cull = (int)rs[22];
+@@ -604,12 +647,12 @@ static void state_of(d3ddev_t *d, rstate_t *st) {
+     st->colorop = (int)ts[1], st->colorarg1 = (int)ts[2], st->colorarg2 = (int)ts[3];
+     st->alphaop = (int)ts[4], st->alphaarg1 = (int)ts[5], st->alphaarg2 = (int)ts[6];
+     uint32_t tf = rs[60];                                /* TEXTUREFACTOR */
+-    st->tfactor[0] = (float)((tf >> 16) & 0xFF) / 255.f, st->tfactor[1] = (float)((tf >> 8) & 0xFF) / 255.f;
+-    st->tfactor[2] = (float)(tf & 0xFF) / 255.f, st->tfactor[3] = (float)(tf >> 24) / 255.f;
++    st->tfactor[0] = (float)((tf >> 16) & 0xFF) * (1.0f / 255.f), st->tfactor[1] = (float)((tf >> 8) & 0xFF) * (1.0f / 255.f);
++    st->tfactor[2] = (float)(tf & 0xFF) * (1.0f / 255.f), st->tfactor[3] = (float)(tf >> 24) * (1.0f / 255.f);
+     uint32_t tex = d->tex[0];
+     st->tex = tex ? hle_dd_surf(TEX(tex)->surface) : NULL;
+     if (st->tex && (st->tex->w <= 0 || st->tex->h <= 0 || !st->tex->px)) st->tex = NULL;
+-    d3d_raster_prepare(st);
++    if (!hle_d3d_gpu) d3d_raster_prepare(st);
+ }
+ /* One vertex of any FVF to screen space. 0 if it is behind the eye. */
+ static int vertex(d3ddev_t *d, const float *mvp, uint32_t fvf, const uint8_t *p, rvert_t *o) {
+@@ -653,51 +696,93 @@ static int vertex(d3ddev_t *d, const float *mvp, uint32_t fvf, const uint8_t *p,
+  * strip, 6 a fan. */
+ static void draw(d3ddev_t *d, uint32_t type, uint32_t fvf, const uint8_t *verts, uint32_t nverts,
+                  const uint16_t *idx, uint32_t nidx) {
+-    rstate_t st;
+-    state_of(d, &st);
+-    if (!st.target || !verts) return;
++    if (d->state_dirty || !d->cached_st.target) {
++        state_of(d, &d->cached_st);
++        d->state_dirty = 0;
++    }
++    const rstate_t *st = &d->cached_st;
++    if (!st->target || !verts) return;
+     uint32_t stride = fvf_size(fvf), n = idx ? nidx : nverts;
+     if (!stride || n > 1u << 20) return;
+-    float vm[16], mvp[16];
+-    mul(d->world, d->view, vm);
+-    mul(vm, d->proj, mvp);
+     d->prims++;
++    int is_xyz = ((fvf & 0x00E) != 0x004);
++    if (!is_xyz && hle_d3d_gpu && hle_d3d_gpu->draw_prim && (type == 4 || type == 5 || type == 6)) {
++        int handled = hle_d3d_gpu->draw_prim(st, type, fvf, verts, stride, nverts, idx, nidx);
++        if (handled >= 0) {
++            d->tris += (uint32_t)handled;
++#ifdef __vita__
++            if (hle_d3d_gpu->record_draw)
++                hle_d3d_gpu->record_draw(0, 0);
++#endif
++            return;
++        }
++    }
++    float vm[16], mvp[16];
++    if (is_xyz) {
++        mul(d->world, d->view, vm);
++        mul(vm, d->proj, mvp);
++    }
+ #define V(i, out) vertex(d, mvp, fvf, verts + (size_t)stride * (size_t)(idx ? idx[i] : (i)), out)
+     rvert_t a, b, c;
+     switch (type) {
+     case 4:
+         for (uint32_t i = 0; i + 2 < n; i += 3)
+-            if (V(i, &a) && V(i + 1, &b) && V(i + 2, &c)) tri(&st, &a, &b, &c), d->tris++;
++            if (V(i, &a) && V(i + 1, &b) && V(i + 2, &c)) tri(st, &a, &b, &c), d->tris++;
+         break;
+     case 5:
+         for (uint32_t i = 0; i + 2 < n; i++)
+             if (V(i, &a) && V(i + 1, &b) && V(i + 2, &c)) {
+-                if (i & 1) tri(&st, &b, &a, &c); else tri(&st, &a, &b, &c);
++                if (i & 1) tri(st, &b, &a, &c); else tri(st, &a, &b, &c);
+                 d->tris++;
+             }
+         break;
+     case 6:
+         if (n >= 3 && V(0, &a))
+             for (uint32_t i = 1; i + 1 < n; i++)
+-                if (V(i, &b) && V(i + 1, &c)) tri(&st, &a, &b, &c), d->tris++;
++                if (V(i, &b) && V(i + 1, &c)) tri(st, &a, &b, &c), d->tris++;
+         break;
+     case 2:
+-        for (uint32_t i = 0; i + 1 < n; i += 2) if (V(i, &a) && V(i + 1, &b)) line(&st, &a, &b);
++        for (uint32_t i = 0; i + 1 < n; i += 2) if (V(i, &a) && V(i + 1, &b)) line(st, &a, &b);
+         break;
+     case 3:
+-        for (uint32_t i = 0; i + 1 < n; i++) if (V(i, &a) && V(i + 1, &b)) line(&st, &a, &b);
++        for (uint32_t i = 0; i + 1 < n; i++) if (V(i, &a) && V(i + 1, &b)) line(st, &a, &b);
+         break;
+     case 1:
+-        for (uint32_t i = 0; i < n; i++) if (V(i, &a)) line(&st, &a, &a);
++        for (uint32_t i = 0; i < n; i++) if (V(i, &a)) line(st, &a, &a);
+         break;
+     }
+ #undef V
+-    if (!hle_d3d_gpu) hle_dd_mark(st.target);
++#ifdef __vita__
++    if (hle_d3d_gpu && hle_d3d_gpu->record_draw)
++        hle_d3d_gpu->record_draw(0, is_xyz);
++#endif
++    if (!hle_d3d_gpu) hle_dd_mark(st->target);
+ }
+ static void dv_DrawPrimitive(void) {                     /* (this, type, fvf, verts, count, flags) */
+     draw(DEV(A32(0)), A32(1), A32(2), (const uint8_t *)APTR(3), A32(4), NULL, 0);
+     RET(D3D_OK, 6);
+ }
++/* Fast direct native entry points (bypasses COM RECOMP_ICALL/shim_entry for wrapped renderer loops) */
++void hle_d3d_fast_set_rs(uint32_t dev_va, uint32_t s, uint32_t v) {
++    d3ddev_t *d = DEV(dev_va);
++    if (s < NRS && d->rs[s] != v) { d->rs[s] = v; d->state_dirty = 1; }
++}
++void hle_d3d_fast_set_tex(uint32_t dev_va, uint32_t stage, uint32_t tex_va) {
++    if (stage < 2) {
++        d3ddev_t *d = DEV(dev_va);
++        if (d->tex[stage] != tex_va) { d->tex[stage] = tex_va; d->state_dirty = 1; }
++    }
++}
++void hle_d3d_fast_set_tss(uint32_t dev_va, uint32_t stage, uint32_t ty, uint32_t v) {
++    if (stage < 2 && ty < NTSS) {
++        d3ddev_t *d = DEV(dev_va);
++        if (d->tss[stage][ty] != v) { d->tss[stage][ty] = v; if (stage == 0) d->state_dirty = 1; }
++    }
++}
++void hle_d3d_fast_draw_prim(uint32_t dev_va, uint32_t type, uint32_t fvf,
++                            const uint8_t *verts, uint32_t nverts) {
++    draw(DEV(dev_va), type, fvf, verts, nverts, NULL, 0);
++}
+ static void dv_DrawIndexedPrimitive(void) {              /* (this, type, fvf, verts, nverts, idx, nidx, flags) */
+     draw(DEV(A32(0)), A32(1), A32(2), (const uint8_t *)APTR(3), A32(4), (const uint16_t *)APTR(5), A32(6));
+     RET(D3D_OK, 8);
+diff --git a/runtime/win32hle/d3d_gpu.h b/runtime/win32hle/d3d_gpu.h
+index 68758bd..0a4253c 100644
+--- a/runtime/win32hle/d3d_gpu.h
++++ b/runtime/win32hle/d3d_gpu.h
+@@ -23,6 +23,14 @@ typedef struct {
+     void (*clear)(surf_t *target, int l, int t, int r, int b, uint32_t flags, uint32_t argb, float z);
+     void (*end_scene)(surf_t *target);
+     void (*sync)(void);
++    /* Optional fast path for pre-transformed D3DFVF_XYZRHW primitives: submits an
++     * entire DrawPrimitive/DrawIndexedPrimitive in one call. Returns number of
++     * triangles submitted (>= 0), or -1 to fall back to per-triangle submission. */
++    int (*draw_prim)(const rstate_t *st, uint32_t type, uint32_t fvf,
++                     const uint8_t *verts, uint32_t stride, uint32_t nverts,
++                     const uint16_t *idx, uint32_t nidx);
++    /* Optional per-DrawPrimitive timing callback (elapsed us, is_xyz_fallback). */
++    void (*record_draw)(uint64_t draw_us, int is_xyz);
+ } d3d_gpu_t;
+ 
+ /* The renderer in use: NULL, d3d_raster.c's software. */
+diff --git a/runtime/win32hle/d3d_raster.c b/runtime/win32hle/d3d_raster.c
+index 86c5312..d1adf09 100644
+--- a/runtime/win32hle/d3d_raster.c
++++ b/runtime/win32hle/d3d_raster.c
+@@ -70,7 +70,10 @@ uint32_t d3d_pack(const surf_t *s, float r, float g, float b, float a) {
+ static void fmt_of(const surf_t *s, rfmt_t *f) {
+     uint32_t m[4];
+     masks_of(s, &m[0], &m[1], &m[2], &m[3]);
+-    for (int i = 0; i < 4; i++) f->mask[i] = m[i], f->sh[i] = shift_of(m[i]), f->bits[i] = bits_of(m[i]);
++    for (int i = 0; i < 4; i++) {
++        f->mask[i] = m[i], f->sh[i] = shift_of(m[i]), f->bits[i] = bits_of(m[i]);
++        f->scale[i] = f->bits[i] ? 1.0f / (float)((1u << f->bits[i]) - 1) : 0.0f;
++    }
+ }
+ static inline uint32_t fmt_pack(const rfmt_t *f, const float c[4]) {
+     uint32_t v = 0;
+@@ -82,12 +85,23 @@ static inline uint32_t fmt_pack(const rfmt_t *f, const float c[4]) {
+     return v;
+ }
+ static inline void fmt_unpack(const rfmt_t *f, uint32_t v, float c[4]) {
+-    for (int i = 0; i < 4; i++)
+-        c[i] = f->bits[i] ? (float)((v & f->mask[i]) >> f->sh[i]) / (float)((1u << f->bits[i]) - 1) : 1.0f;
++    for (int i = 0; i < 4; i++)                          /* a multiply, not a divide: this runs for every blended pixel */
++        c[i] = f->bits[i] ? (float)((v & f->mask[i]) >> f->sh[i]) * f->scale[i] : 1.0f;
+ }
++/* HLE_D3DFPS's breakdown: time remaking texture caches and drawing queued triangles. */
++#include <time.h>
++double g_prof_tex_ms, g_prof_flush_ms;
++unsigned g_prof_tex_n, g_prof_flush_n;
++static double prof_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
+ /* The texture as ARGB8888, remade when its pixels or key have changed. */
++static void tex_cache_build(surf_t *t);
+ static void tex_cache(surf_t *t) {
+     if (t->argb && t->argb_gen == t->gen && t->argb_w == t->w && t->argb_h == t->h) return;
++    double t0 = prof_now();
++    tex_cache_build(t);
++    g_prof_tex_ms += prof_now() - t0, g_prof_tex_n++;
++}
++static void tex_cache_build(surf_t *t) {
+     size_t n = (size_t)t->w * (size_t)t->h;
+     if (t->argb && (t->argb_w != t->w || t->argb_h != t->h)) {   /* resized (SetSurfaceDesc): a new cache */
+         free(t->argb), free(t->keyed);
+@@ -98,6 +112,85 @@ static void tex_cache(surf_t *t) {
+         if (!t->argb || !t->keyed) hle_fatal("no memory for a %dx%d texture's cache", t->w, t->h);
+         t->argb_w = t->w, t->argb_h = t->h;
+     }
++#ifdef __vita__
++    /* Fast integer LUT conversion for PS Vita (no per-pixel float d3d_texel). */
++    static const uint8_t k5[32] = {
++          0,   8,  16,  25,  33,  41,  49,  58,  66,  74,  82,  90,  99, 107, 115, 123,
++        132, 140, 148, 156, 165, 173, 181, 189, 197, 206, 214, 222, 230, 239, 247, 255,
++    };
++    static const uint8_t k6[64] = {
++          0,   4,   8,  12,  16,  20,  24,  28,  32,  36,  40,  45,  49,  53,  57,  61,
++         65,  69,  73,  77,  81,  85,  89,  93,  97, 101, 105, 109, 113, 117, 121, 125,
++        130, 134, 138, 142, 146, 150, 154, 158, 162, 166, 170, 174, 178, 182, 186, 190,
++        194, 198, 202, 206, 210, 215, 219, 223, 227, 231, 235, 239, 243, 247, 251, 255,
++    };
++    uint32_t ck_lo = t->ck_lo, ck_hi = t->ck_hi < t->ck_lo ? t->ck_lo : t->ck_hi;
++    int has_ck = t->ck_src != 0;
++    if (t->bpp == 16 && t->gmask == 0x03E0u) {
++        int has_a = (t->amask == 0x8000u);
++        for (int y = 0; y < t->h; y++) {
++            const uint16_t *src = (const uint16_t *)(t->px + (size_t)y * (size_t)t->pitch);
++            uint32_t *dst = t->argb + (size_t)y * (size_t)t->w;
++            uint8_t *kd = t->keyed + (size_t)y * (size_t)t->w;
++            for (int x = 0; x < t->w; x++) {
++                uint32_t v = src[x];
++                kd[x] = (uint8_t)(has_ck && v >= ck_lo && v <= ck_hi);
++                uint32_t a = has_a ? ((v & 0x8000u) ? 255u : 0u) : 255u;
++                dst[x] = (a << 24) | ((uint32_t)k5[(v >> 10) & 31u] << 16) |
++                         ((uint32_t)k5[(v >> 5) & 31u] << 8) | k5[v & 31u];
++            }
++        }
++        t->argb_gen = t->gen;
++        return;
++    }
++    if (t->bpp == 16 && (t->gmask == 0x07E0u || !t->gmask)) {
++        for (int y = 0; y < t->h; y++) {
++            const uint16_t *src = (const uint16_t *)(t->px + (size_t)y * (size_t)t->pitch);
++            uint32_t *dst = t->argb + (size_t)y * (size_t)t->w;
++            uint8_t *kd = t->keyed + (size_t)y * (size_t)t->w;
++            for (int x = 0; x < t->w; x++) {
++                uint32_t v = src[x];
++                kd[x] = (uint8_t)(has_ck && v >= ck_lo && v <= ck_hi);
++                dst[x] = 0xFF000000u | ((uint32_t)k5[(v >> 11) & 31u] << 16) |
++                         ((uint32_t)k6[(v >> 5) & 63u] << 8) | k5[v & 31u];
++            }
++        }
++        t->argb_gen = t->gen;
++        return;
++    }
++    if (t->bpp == 16 && t->gmask == 0x00F0u) {
++        int has_a = (t->amask == 0xF000u);
++        for (int y = 0; y < t->h; y++) {
++            const uint16_t *src = (const uint16_t *)(t->px + (size_t)y * (size_t)t->pitch);
++            uint32_t *dst = t->argb + (size_t)y * (size_t)t->w;
++            uint8_t *kd = t->keyed + (size_t)y * (size_t)t->w;
++            for (int x = 0; x < t->w; x++) {
++                uint32_t v = src[x];
++                kd[x] = (uint8_t)(has_ck && v >= ck_lo && v <= ck_hi);
++                uint32_t a = has_a ? (((v >> 12) & 15u) * 17u) : 255u;
++                dst[x] = (a << 24) | ((((v >> 8) & 15u) * 17u) << 16) |
++                         ((((v >> 4) & 15u) * 17u) << 8) | ((v & 15u) * 17u);
++            }
++        }
++        t->argb_gen = t->gen;
++        return;
++    }
++    if (t->bpp == 32 && (t->gmask == 0xFF00u || !t->gmask)) {
++        uint32_t or_a = t->amask ? 0u : 0xFF000000u;
++        for (int y = 0; y < t->h; y++) {
++            const uint32_t *src = (const uint32_t *)(t->px + (size_t)y * (size_t)t->pitch);
++            uint32_t *dst = t->argb + (size_t)y * (size_t)t->w;
++            uint8_t *kd = t->keyed + (size_t)y * (size_t)t->w;
++            for (int x = 0; x < t->w; x++) {
++                uint32_t v = src[x];
++                kd[x] = (uint8_t)(has_ck && v >= ck_lo && v <= ck_hi);
++                dst[x] = v | or_a;
++            }
++        }
++        t->argb_gen = t->gen;
++        return;
++    }
++#endif
+     for (int y = 0; y < t->h; y++)
+         for (int x = 0; x < t->w; x++) {
+             float c[4];
+@@ -150,7 +243,11 @@ static inline void sample(const rstate_t *st, float u, float v, float out[4], in
+     int w = t->w, h = t->h;
+     const uint32_t *px = t->argb;
+     const uint8_t *kk = t->keyed;
++#ifdef __vita__
++    if (1) {                                             /* PS Vita: disable CPU-heavy 4-tap bilinear filtering */
++#else
+     if (!st->bilinear) {
++#endif
+         int ix = (int)floorf(u * (float)w), iy = (int)floorf(v * (float)h);
+         if (st->wrap_u) { ix %= w; if (ix < 0) ix += w; } else ix = ix < 0 ? 0 : ix >= w ? w - 1 : ix;
+         if (st->wrap_v) { iy %= h; if (iy < 0) iy += h; } else iy = iy < 0 ? 0 : iy >= h ? h - 1 : iy;
+@@ -265,6 +362,206 @@ static inline float edge(float ax, float ay, float bx, float by, float px, float
+     return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+ }
+ 
++/* ---- the fast path ----
++ * shade() for the common target, a 32-bit XRGB surface: the same steps
++ * (depth, texture and colour key, the stage's colour and alpha operations,
++ * alpha test, specular, fog, blending), in 0..255 with the choices made once a
++ * triangle, the texture read as integers and the pixel stored as is. The
++ * result is shade()'s to within a step of rounding. Other targets go through
++ * shade(). HLE_D3DFPS counts which way each pixel went, and why. */
++enum { WHY_TARGET = 1 };
++typedef struct { int ok, why, is565, tex_col, tex_alpha, need_alpha, need_t; float tf[4]; } fast_t;
++unsigned long long g_prof_px_fast, g_prof_px_slow[64];
++
++static void fast_of(const rstate_t *st, fast_t *f) {
++    memset(f, 0, sizeof *f);
++    const surf_t *t = st->target;
++    const rfmt_t *m = &st->tfmt;
++    if (t && t->bpp == 16 && m->mask[0] == 0xF800u && m->mask[1] == 0x07E0u && m->mask[2] == 0x001Fu && !m->bits[3]) {
++        f->is565 = 1;
++    } else if (!t || t->bpp != 32 || m->mask[0] != 0xFF0000u || m->mask[1] != 0xFF00u || m->mask[2] != 0xFFu || m->bits[3]) {
++        f->why |= WHY_TARGET;
++    }
++    if (f->why) return;
++    f->tex_col = st->tex && st->colorop != 1;            /* else the diffuse colour, as shade() */
++    f->tex_alpha = st->tex && st->alphaop != 1;
++    f->need_alpha = st->blend || st->alphatest;          /* the target keeps none */
++    f->need_t = st->tex != NULL;                         /* shade() samples it for the key either way */
++    for (int i = 0; i < 4; i++) f->tf[i] = st->tfactor[i] * 255.f;
++    f->ok = 1;
++}
++/* The texel at (u, v) as ARGB, as sample() finds it; *keyed as sample() sets it. */
++static inline uint32_t fast_texel(const rstate_t *st, float u, float v, int *keyed) {
++    const surf_t *t = st->tex;
++    int w = t->w, h = t->h;
++    const uint32_t *px = t->argb;
++    const uint8_t *kk = t->keyed;
++#ifdef __vita__
++    /* PS Vita: disable CPU-heavy 4-tap bilinear filtering; single-tap nearest with
++     * fast power-of-2 bitmask wrap (zero modulo divisions per pixel). */
++    float fu = u * (float)w, fv = v * (float)h;
++    int ix = (int)fu - (fu < 0.0f && (float)(int)fu != fu);
++    int iy = (int)fv - (fv < 0.0f && (float)(int)fv != fv);
++    if (st->wrap_u) {
++        if ((w & (w - 1)) == 0) ix &= (w - 1);
++        else { ix %= w; if (ix < 0) ix += w; }
++    } else {
++        if (ix < 0) ix = 0; else if (ix >= w) ix = w - 1;
++    }
++    if (st->wrap_v) {
++        if ((h & (h - 1)) == 0) iy &= (h - 1);
++        else { iy %= h; if (iy < 0) iy += h; }
++    } else {
++        if (iy < 0) iy = 0; else if (iy >= h) iy = h - 1;
++    }
++    size_t i = (size_t)iy * (size_t)w + (size_t)ix;
++    *keyed = kk[i];
++    return px[i];
++#else
++    if (!st->bilinear) {
++        int ix = (int)floorf(u * (float)w), iy = (int)floorf(v * (float)h);
++        if (st->wrap_u) { ix %= w; if (ix < 0) ix += w; } else ix = ix < 0 ? 0 : ix >= w ? w - 1 : ix;
++        if (st->wrap_v) { iy %= h; if (iy < 0) iy += h; } else iy = iy < 0 ? 0 : iy >= h ? h - 1 : iy;
++        size_t i = (size_t)iy * (size_t)w + (size_t)ix;
++        *keyed = kk[i];
++        return px[i];
++    }
++    float x = u * (float)w - 0.5f, y = v * (float)h - 0.5f;
++    int x0 = (int)floorf(x), y0 = (int)floorf(y);
++    int fx = (int)((x - (float)x0) * 256.f), fy = (int)((y - (float)y0) * 256.f);
++    int xa = x0, xb = x0 + 1, ya = y0, yb = y0 + 1;
++    if (st->wrap_u) { xa %= w; if (xa < 0) xa += w; xb %= w; if (xb < 0) xb += w; }
++    else { xa = xa < 0 ? 0 : xa >= w ? w - 1 : xa; xb = xb < 0 ? 0 : xb >= w ? w - 1 : xb; }
++    if (st->wrap_v) { ya %= h; if (ya < 0) ya += h; yb %= h; if (yb < 0) yb += h; }
++    else { ya = ya < 0 ? 0 : ya >= h ? h - 1 : ya; yb = yb < 0 ? 0 : yb >= h ? h - 1 : yb; }
++    size_t id[4] = { (size_t)ya * (size_t)w + (size_t)xa, (size_t)ya * (size_t)w + (size_t)xb,
++                     (size_t)yb * (size_t)w + (size_t)xa, (size_t)yb * (size_t)w + (size_t)xb };
++    uint32_t wgt[4] = { (uint32_t)((256 - fx) * (256 - fy)), (uint32_t)(fx * (256 - fy)), (uint32_t)((256 - fx) * fy), (uint32_t)(fx * fy) };
++    uint32_t r = 0, g = 0, b = 0, a = 0, kw = 0;
++    for (int k = 0; k < 4; k++) {
++        if (kk[id[k]] && st->colorkey) { kw += wgt[k]; continue; }   /* transparent black */
++        uint32_t c = px[id[k]], q = wgt[k];
++        r += ((c >> 16) & 0xFF) * q, g += ((c >> 8) & 0xFF) * q, b += (c & 0xFF) * q, a += (c >> 24) * q;
++    }
++    *keyed = kw > 32768;
++    return ((a + 32768) >> 16) << 24 | ((r + 32768) >> 16) << 16 | ((g + 32768) >> 16) << 8 | ((b + 32768) >> 16);
++#endif
++}
++/* arg() in 0..255: 0 diffuse, 1 current (the diffuse, at stage 0), 2 texture, 3 tfactor; 0x10 complement, 0x20 alpha. */
++static inline void fast_arg(int a, const float tex[4], const float dif[4], const float tf[4], float out[4]) {
++    const float *src = (a & 0xF) == 2 ? tex : (a & 0xF) == 3 ? tf : dif;
++    out[0] = src[0], out[1] = src[1], out[2] = src[2], out[3] = src[3];
++    if (a & 0x20) out[0] = out[1] = out[2] = out[3];
++    if (a & 0x10) for (int i = 0; i < 4; i++) out[i] = 255.f - out[i];
++}
++/* op1() in 0..255. */
++static inline float fast_op(int op, float a, float b) {
++    switch (op) {
++    case 2: return a;
++    case 3: return b;
++    case 4: return a * b * (1 / 255.f);
++    case 5: { float r = a * b * (2 / 255.f); return r > 255.f ? 255.f : r; }
++    case 6: { float r = a * b * (4 / 255.f); return r > 255.f ? 255.f : r; }
++    case 7: { float r = a + b; return r > 255.f ? 255.f : r; }
++    case 8: { float r = a + b - 127.5f; return r < 0 ? 0 : r > 255.f ? 255.f : r; }
++    case 10: return a - b < 0 ? 0 : a - b;
++    case 11: { float r = a + b - a * b * (1 / 255.f); return r > 255.f ? 255.f : r; }
++    default: return b;
++    }
++}
++static inline void fast_pixel(const rstate_t *st, const fast_t *f, int x, int y, float z, const float att[12]) {
++    uint8_t *row_ptr = st->target->px + (size_t)y * (size_t)st->target->pitch;
++    uint16_t *tp16 = f->is565 ? ((uint16_t *)row_ptr + x) : NULL;
++    uint32_t *tp32 = f->is565 ? NULL : ((uint32_t *)row_ptr + x);
++    uint16_t *zp = NULL;
++    if (st->zbuf && st->zenable) {                       /* as shade() */
++        zp = (uint16_t *)(st->zbuf->px + (size_t)y * (size_t)st->zbuf->pitch) + x;
++        float zv = z < 0 ? 0 : z > 1 ? 1 : z;
++        uint16_t zi = (uint16_t)(zv * 65535.f);
++        if (!cmp(st->zfunc, (float)zi, (float)*zp)) return;
++        if (!st->zwrite) zp = NULL;
++        else z = (float)zi;
++    }
++    float dif[4] = { att[0] * 255.f, att[1] * 255.f, att[2] * 255.f, att[3] * 255.f }, tex[4] = { 255.f, 255.f, 255.f, 255.f }, col[4];
++    if (f->need_t) {
++        int keyed;
++        uint32_t c = fast_texel(st, att[8], att[9], &keyed);
++        if (keyed && st->colorkey) return;
++        tex[0] = (float)((c >> 16) & 0xFF), tex[1] = (float)((c >> 8) & 0xFF), tex[2] = (float)(c & 0xFF), tex[3] = (float)(c >> 24);
++    }
++    float a1[4], a2[4];
++    if (f->tex_col) {
++        if (st->colorop == 2 && !(st->colorarg1 & 0x30)) {   /* SELECTARG1, the usual: no copies */
++            const float *s = (st->colorarg1 & 0xF) == 2 ? tex : (st->colorarg1 & 0xF) == 3 ? f->tf : dif;
++            col[0] = s[0], col[1] = s[1], col[2] = s[2];
++        } else if (st->colorop == 4 && !((st->colorarg1 | st->colorarg2) & 0x30)) {   /* MODULATE */
++            const float *s = (st->colorarg1 & 0xF) == 2 ? tex : (st->colorarg1 & 0xF) == 3 ? f->tf : dif;
++            const float *u = (st->colorarg2 & 0xF) == 2 ? tex : (st->colorarg2 & 0xF) == 3 ? f->tf : dif;
++            for (int i = 0; i < 3; i++) col[i] = s[i] * u[i] * (1 / 255.f);
++        } else {
++            fast_arg(st->colorarg1, tex, dif, f->tf, a1);
++            fast_arg(st->colorarg2, tex, dif, f->tf, a2);
++            for (int i = 0; i < 3; i++) col[i] = fast_op(st->colorop, a1[i], a2[i]);
++        }
++    } else {
++        col[0] = dif[0], col[1] = dif[1], col[2] = dif[2];
++    }
++    if (!f->need_alpha) {
++        col[3] = 0;
++    } else if (f->tex_alpha) {
++        fast_arg(st->alphaarg1, tex, dif, f->tf, a1);
++        fast_arg(st->alphaarg2, tex, dif, f->tf, a2);
++        col[3] = fast_op(st->alphaop, a1[3], a2[3]);
++    } else {
++        col[3] = dif[3];
++    }
++    if (st->alphatest && !cmp(st->alphafunc, col[3], st->alpharef)) return;
++    if (st->specular) for (int i = 0; i < 3; i++) { col[i] += att[4 + i] * 255.f; if (col[i] > 255.f) col[i] = 255.f; }
++    if (st->fog) {
++        float g = att[7] < 0 ? 0 : att[7] > 1 ? 1 : att[7];
++        col[0] = col[0] * g + st->fog_r * 255.f * (1 - g);
++        col[1] = col[1] * g + st->fog_g * 255.f * (1 - g);
++        col[2] = col[2] * g + st->fog_b * 255.f * (1 - g);
++    }
++    if (st->blend) {                                     /* factor() wants 0..1 */
++        float s[4] = { col[0] * (1 / 255.f), col[1] * (1 / 255.f), col[2] * (1 / 255.f), col[3] * (1 / 255.f) };
++        float d[4];
++        if (f->is565) {
++            uint16_t dv = *tp16;
++            d[0] = (float)(dv >> 11) * (1 / 31.f);
++            d[1] = (float)((dv >> 5) & 63u) * (1 / 63.f);
++            d[2] = (float)(dv & 31u) * (1 / 31.f);
++            d[3] = 1.f;
++        } else {
++            uint32_t dv = *tp32;
++            d[0] = (float)((dv >> 16) & 0xFF) * (1 / 255.f);
++            d[1] = (float)((dv >> 8) & 0xFF) * (1 / 255.f);
++            d[2] = (float)(dv & 0xFF) * (1 / 255.f);
++            d[3] = 1.f;
++        }
++        float sf[4], df[4];
++        factor(st->srcblend, s, d, sf);
++        factor(st->dstblend, s, d, df);
++        if (st->srcblend == 12) for (int i = 0; i < 4; i++) df[i] = 1 - s[3];   /* BOTHSRCALPHA */
++        if (st->srcblend == 13) for (int i = 0; i < 4; i++) df[i] = s[3];
++        for (int i = 0; i < 3; i++) col[i] = (s[i] * sf[i] + d[i] * df[i]) * 255.f;
++    }
++    if (f->is565) {
++        uint32_t r = (uint32_t)(col[0] < 0 ? 0 : col[0] > 255.f ? 255.f : col[0]);
++        uint32_t g = (uint32_t)(col[1] < 0 ? 0 : col[1] > 255.f ? 255.f : col[1]);
++        uint32_t b = (uint32_t)(col[2] < 0 ? 0 : col[2] > 255.f ? 255.f : col[2]);
++        *tp16 = (uint16_t)(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
++    } else {
++        uint32_t v = 0;
++        for (int i = 0; i < 3; i++) {
++            float c = col[i] < 0 ? 0 : col[i] > 255.f ? 255.f : col[i];
++            v |= (uint32_t)(c + 0.5f) << (16 - 8 * i);
++        }
++        *tp32 = v;
++    }
++    if (zp) *zp = (uint16_t)z;
++}
++
+ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b, const rvert_t *c) {
+     float area = edge(a->x, a->y, b->x, b->y, c->x, c->y);
+     if (area == 0 || !isfinite(area)) return;
+@@ -282,17 +579,31 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
+     if (y1 > st->clip_b) y1 = st->clip_b;
+     if (x0 >= x1 || y0 >= y1) return;
+     /* What is interpolated, each divided by w (times rhw) so it is linear in
+-     * screen space; z is linear in screen space as it is. */
++     * screen space; z is linear in screen space as it is. Only what this
++     * state reads is interpolated: colour always, specular, fog and the
++     * texture coordinates when they are used. When the three rhw are the
++     * same (a screen-space quad: backgrounds, sprites, the movie) there is
++     * nothing to correct, and the per-pixel divide goes. */
+     const rvert_t *v[3] = { a, b, c };
+     float att[3][12], rhw[3];
++    int use[10], nuse = 0;
++    for (int k = 0; k < 4; k++) use[nuse++] = k;
++    if (st->specular) for (int k = 4; k < 7; k++) use[nuse++] = k;
++    if (st->fog) use[nuse++] = 7;
++    if (st->tex) use[nuse++] = 8, use[nuse++] = 9;
++    for (int i = 0; i < 3; i++) rhw[i] = v[i]->rhw > 0 && isfinite(v[i]->rhw) ? v[i]->rhw : 1.0f;
++    int affine = fabsf(rhw[0] - rhw[1]) <= rhw[0] * 1e-6f && fabsf(rhw[0] - rhw[2]) <= rhw[0] * 1e-6f;
+     for (int i = 0; i < 3; i++) {
+-        float q = v[i]->rhw > 0 && isfinite(v[i]->rhw) ? v[i]->rhw : 1.0f;
++        float q = affine ? 1.0f : rhw[i];
+         const rvert_t *s = st->flat ? a : v[i];
+-        rhw[i] = q;
+         float in[12] = { s->r, s->g, s->b, s->a, s->sr, s->sg, s->sb, v[i]->fog, v[i]->u, v[i]->v, 0, 0 };
+         for (int k = 0; k < 10; k++) att[i][k] = in[k] * q;
++        if (affine) rhw[i] = 1.0f;
+     }
+     float inv = 1.0f / area;
++    fast_t fast;
++    fast_of(st, &fast);
++    unsigned long long npx = 0;
+     /* Top-left fill rule: an edge's own pixels belong to it when it is a top
+      * or a left edge; elsewhere a pixel exactly on it is skipped. */
+     float bias[3];
+@@ -302,22 +613,65 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
+         int topleft = (dy < 0) || (dy == 0 && dx > 0);
+         bias[i] = topleft ? 0 : -1e-6f;
+     }
+-    /* Each edge function is linear in x: step it along the row. */
++    /* Each edge function is linear in x: step it along the row. So is every
++     * attribute (times rhw), rhw itself and z: each a plane, its value at the
++     * row's first pixel from the barycentrics, then a step per pixel. */
+     float e0dx = -(c->y - b->y), e1dx = -(a->y - c->y), e2dx = -(b->y - a->y);
++    float edx[3] = { e0dx, e1dx, e2dx };
++    float adx[10], qdx = (e0dx * rhw[0] + e1dx * rhw[1] + e2dx * rhw[2]) * inv;
++    for (int n = 0; n < nuse; n++) {
++        int k = use[n];
++        adx[k] = (e0dx * att[0][k] + e1dx * att[1][k] + e2dx * att[2][k]) * inv;
++    }
+     for (int y = y0; y < y1; y++) {
+         float py = (float)y + 0.5f, px = (float)x0 + 0.5f;
+-        float w0 = edge(b->x, b->y, c->x, c->y, px, py);
+-        float w1 = edge(c->x, c->y, a->x, a->y, px, py);
+-        float w2 = edge(a->x, a->y, b->x, b->y, px, py);
+-        for (int x = x0; x < x1; x++, w0 += e0dx, w1 += e1dx, w2 += e2dx) {
+-            if (w0 + bias[0] < 0 || w1 + bias[1] < 0 || w2 + bias[2] < 0) continue;
+-            float b0 = w0 * inv, b1 = w1 * inv, b2 = w2 * inv;
+-            float q = b0 * rhw[0] + b1 * rhw[1] + b2 * rhw[2];
+-            float rq = q != 0 ? 1.0f / q : 0, out[12];
+-            for (int k = 0; k < 10; k++) out[k] = (b0 * att[0][k] + b1 * att[1][k] + b2 * att[2][k]) * rq;
+-            shade(st, x, y, b0 * a->z + b1 * b->z + b2 * c->z, out);
++        float w[3] = { edge(b->x, b->y, c->x, c->y, px, py), edge(c->x, c->y, a->x, a->y, px, py),
++                       edge(a->x, a->y, b->x, b->y, px, py) };
++        /* The row's span inside all three edges, found from each edge's
++         * crossing and widened by a pixel: the exact test below still
++         * decides each pixel, this only skips the box's empty ends. */
++        int sx0 = x0, sx1 = x1;
++        for (int i = 0; i < 3; i++) {
++            float w0 = w[i] + bias[i];
++            if (edx[i] > 0) {
++                if (w0 < 0) { float t = -w0 / edx[i]; if (t > (float)(x1 - x0)) { sx0 = x1; break; } int s = x0 + (int)t - 1; if (s > sx0) sx0 = s; }
++            } else if (edx[i] < 0) {
++                if (w0 < 0) { sx1 = x0; break; }
++                float t = w0 / -edx[i];
++                if (t < (float)(x1 - x0)) { int e = x0 + (int)t + 2; if (e < sx1) sx1 = e; }
++            } else if (w0 < 0) { sx1 = x0; break; }
++        }
++        if (sx0 < x0) sx0 = x0;
++        if (sx1 > x1) sx1 = x1;
++        if (sx0 >= sx1) continue;
++        npx += (unsigned)(sx1 - sx0);
++        float skip = (float)(sx0 - x0);
++        float w0 = w[0] + e0dx * skip, w1 = w[1] + e1dx * skip, w2 = w[2] + e2dx * skip;
++        float b0 = w0 * inv, b1 = w1 * inv, b2 = w2 * inv;
++        float q = b0 * rhw[0] + b1 * rhw[1] + b2 * rhw[2];
++        float az = a->z * inv, bz = b->z * inv, cz = c->z * inv;
++        float av[10], out[12] = { 0 };
++        for (int n = 0; n < nuse; n++) {
++            int k = use[n];
++            av[k] = b0 * att[0][k] + b1 * att[1][k] + b2 * att[2][k];
++        }
++        for (int x = sx0; x < sx1; x++) {
++            if (w0 + bias[0] >= 0 && w1 + bias[1] >= 0 && w2 + bias[2] >= 0) {
++                if (affine) for (int n = 0; n < nuse; n++) out[use[n]] = av[use[n]];
++                else {
++                    float rq = q != 0 ? 1.0f / q : 0;
++                    for (int n = 0; n < nuse; n++) out[use[n]] = av[use[n]] * rq;
++                }
++                float z = w0 * az + w1 * bz + w2 * cz;   /* z exact, as the depth test wants */
++                if (fast.ok) fast_pixel(st, &fast, x, y, z, out);
++                else shade(st, x, y, z, out);
++            }
++            w0 += e0dx, w1 += e1dx, w2 += e2dx, q += qdx;
++            for (int n = 0; n < nuse; n++) av[use[n]] += adx[use[n]];
+         }
+     }
++    if (fast.ok) __atomic_fetch_add(&g_prof_px_fast, npx, __ATOMIC_RELAXED);
++    else __atomic_fetch_add(&g_prof_px_slow[fast.why & 63], npx, __ATOMIC_RELAXED);
+ }
+ 
+ void d3d_raster_line(const rstate_t *st, const rvert_t *a, const rvert_t *b) {
+@@ -350,11 +704,16 @@ static int g_ncmd, g_cap_cmd, g_nstate, g_cap_state;
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t g_go = PTHREAD_COND_INITIALIZER, g_done = PTHREAD_COND_INITIALIZER;
+-static int g_nthreads, g_job, g_pending, g_top, g_height;
++static int g_nthreads, g_job, g_pending, g_top, g_height, g_nbands;
++static int g_caller_draws = 1;                           /* 0: only the pool draws (it is on the fast cores) */
++static int g_next;                                       /* the next strip to draw, taken atomically */
+ 
+-static void run_band(int band) {
+-    int bands = g_nthreads + 1;
+-    int y0 = g_top + g_height * band / bands, y1 = g_top + g_height * (band + 1) / bands;
++/* Strips, not one band a thread: a phone's cores differ (the Thor: one fast,
++ * four middling, three slow), and with equal bands every frame waits for the
++ * slowest. Each thread takes the next strip as it finishes one, so the fast
++ * cores draw more of the screen. */
++#define STRIP_ROWS 16
++static void run_rows(int y0, int y1) {
+     rstate_t st;
+     int last = -1;
+     for (int i = 0; i < g_ncmd; i++) {
+@@ -370,14 +729,55 @@ static void run_band(int band) {
+         else d3d_raster_triangle(&st, &c->v[0], &c->v[1], &c->v[2]);
+     }
+ }
++static void run_strips(void) {
++    for (;;) {
++        int k = __atomic_fetch_add(&g_next, 1, __ATOMIC_RELAXED);
++        if (k >= g_nbands) return;
++        int y0 = g_top + k * STRIP_ROWS, y1 = y0 + STRIP_ROWS;
++        if (y1 > g_top + g_height) y1 = g_top + g_height;
++        run_rows(y0, y1);
++    }
++}
++#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++#include <sched.h>
++#include <stdio.h>
++static cpu_set_t g_fast_cpus;
++/* The cores worth drawing on: those at least 3/4 as fast as the fastest. A
++ * phone's small cores draw a pixel 7 to 10 times slower than its big ones
++ * (the Thor's: 150-340 ns against 14-44): they add little to a frame, hold it
++ * up when one of them has the last strip, and spend power and heat on it.
++ * 0 when the speeds can't be read or every core is alike. */
++static int fast_cpus(void) {
++    long n = sysconf(_SC_NPROCESSORS_CONF), f[64], top = 0;
++    if (n < 2 || n > 64) return 0;
++    for (long i = 0; i < n; i++) {
++        char path[96];
++        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", i);
++        FILE *fp = fopen(path, "r");
++        f[i] = 0;
++        if (fp) { if (fscanf(fp, "%ld", &f[i]) != 1) f[i] = 0; fclose(fp); }
++        if (f[i] > top) top = f[i];
++    }
++    if (top <= 0) return 0;
++    int k = 0;
++    CPU_ZERO(&g_fast_cpus);
++    for (long i = 0; i < n; i++)
++        if (f[i] * 4 >= top * 3) { CPU_SET((int)i, &g_fast_cpus); k++; }
++    return k < n ? k : 0;
++}
++#endif
+ static void *worker(void *arg) {
+-    int band = (int)(intptr_t)arg, seen = 0;
++#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++    if (!g_caller_draws) sched_setaffinity(0, sizeof g_fast_cpus, &g_fast_cpus);
++#endif
++    (void)arg;
++    int seen = 0;
+     for (;;) {
+         pthread_mutex_lock(&g_mu);
+         while (g_job == seen) pthread_cond_wait(&g_go, &g_mu);
+         seen = g_job;
+         pthread_mutex_unlock(&g_mu);
+-        run_band(band);
++        run_strips();
+         pthread_mutex_lock(&g_mu);
+         if (--g_pending == 0) pthread_cond_signal(&g_done);
+         pthread_mutex_unlock(&g_mu);
+@@ -388,6 +788,8 @@ static void pool(void) {
+     if (g_nthreads) return;
+ #ifdef __EMSCRIPTEN__
+     long n = 1;                                          /* a browser's worker pool is fixed at load: draw here */
++#elif defined(__vita__)
++    long n = 3;                                          /* PS Vita: 3 user Cortex-A9 cores */
+ #else
+     long n = sysconf(_SC_NPROCESSORS_ONLN);
+ #endif
+@@ -396,9 +798,25 @@ static void pool(void) {
+     if (n < 1) n = 1;
+     if (n > 16) n = 16;
+     g_nthreads = (int)n - 1;                             /* the caller draws a band too */
++#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++    int k;
++    if (!e && (k = fast_cpus()) > 1) {                   /* a thread on each fast core; the caller waits */
++        if (k > 16) k = 16;
++        g_nthreads = k, g_caller_draws = 0;
++    }
++    fprintf(stderr, "[d3d] drawing on %d threads%s\n", g_nthreads + g_caller_draws, g_caller_draws ? "" : ", the faster cores");
++#endif
+     for (int i = 0; i < g_nthreads; i++) {
+         pthread_t t;
++#ifdef __vita__
++        pthread_attr_t attr;
++        pthread_attr_init(&attr);
++        pthread_attr_setstacksize(&attr, 256u << 10);
++        pthread_create(&t, &attr, worker, (void *)(intptr_t)(i + 1));
++        pthread_attr_destroy(&attr);
++#else
+         pthread_create(&t, NULL, worker, (void *)(intptr_t)(i + 1));
++#endif
+         pthread_detach(t);
+     }
+ }
+@@ -431,6 +849,7 @@ void d3d_raster_submit_line(const rstate_t *st, const rvert_t *a, const rvert_t
+ }
+ void d3d_raster_flush(void) {
+     if (!g_ncmd) return;
++    double t0 = prof_now();
+     pool();
+     int top = 1 << 30, bottom = 0;
+     for (int i = 0; i < g_nstate; i++) {
+@@ -438,21 +857,21 @@ void d3d_raster_flush(void) {
+         if (g_states[i].clip_b > bottom) bottom = g_states[i].clip_b;
+     }
+     g_top = top, g_height = bottom > top ? bottom - top : 0;
+-    if (g_nthreads && g_height >= 64) {
++    g_nbands = (g_height + STRIP_ROWS - 1) / STRIP_ROWS;
++    g_next = 0;
++    if (g_nthreads && g_nbands > 1) {
+         pthread_mutex_lock(&g_mu);
+         g_pending = g_nthreads;
+         g_job++;
+         pthread_cond_broadcast(&g_go);
+         pthread_mutex_unlock(&g_mu);
+-        run_band(0);
++        if (g_caller_draws) run_strips();                /* the caller draws strips too */
+         pthread_mutex_lock(&g_mu);
+         while (g_pending) pthread_cond_wait(&g_done, &g_mu);
+         pthread_mutex_unlock(&g_mu);
+     } else {
+-        int keep = g_nthreads;
+-        g_nthreads = 0;                                  /* one band: all of it */
+-        run_band(0);
+-        g_nthreads = keep;
++        run_rows(g_top, g_top + g_height);
+     }
+     g_ncmd = 0, g_nstate = 0;
++    g_prof_flush_ms += prof_now() - t0, g_prof_flush_n++;
+ }
+diff --git a/runtime/win32hle/d3d_raster.h b/runtime/win32hle/d3d_raster.h
+index 9ddb588..d5f65e7 100644
+--- a/runtime/win32hle/d3d_raster.h
++++ b/runtime/win32hle/d3d_raster.h
+@@ -18,7 +18,7 @@ typedef struct {
+ /* What a triangle is drawn with: the device's render and texture-stage
+  * states, read out by d3d.c. */
+ /* A pixel format, decoded once: each channel's shift and width. */
+-typedef struct { int sh[4], bits[4]; uint32_t mask[4]; } rfmt_t;
++typedef struct { int sh[4], bits[4]; uint32_t mask[4]; float scale[4]; } rfmt_t;   /* scale: 1 / channel max */
+ 
+ typedef struct {
+     surf_t *target, *zbuf, *tex;
+@@ -26,7 +26,7 @@ typedef struct {
+     int clip_l, clip_t, clip_r, clip_b;  /* the viewport, clipped to the target */
+     int zenable, zwrite, zfunc;
+     int alphatest, alphafunc; float alpharef;
+-    int blend, srcblend, dstblend;
++    int blend, srcblend, dstblend, blendop;
+     int colorkey;
+     int fog; float fog_r, fog_g, fog_b;
+     int specular;
+diff --git a/runtime/win32hle/ddraw.c b/runtime/win32hle/ddraw.c
+index a5ed04c..73edc7e 100644
+--- a/runtime/win32hle/ddraw.c
++++ b/runtime/win32hle/ddraw.c
+@@ -125,7 +125,12 @@ surf_t *hle_dd_surf(uint32_t obj) {
+     if (!obj || !g_vt_surf || MEM32(obj) != g_vt_surf) return NULL;
+     return S(obj);
+ }
+-void hle_dd_mark(surf_t *s) { s->gen++; if (s == g_primary) { g_frame_seq++; if (hle_dd_primary_hook) hle_dd_primary_hook(); } }
++void hle_dd_mark_rect(surf_t *s, int x0, int y0, int x1, int y1) {
++    s->gen++;
++    if (hle_dd_dirty_hook) hle_dd_dirty_hook(s, x0, y0, x1, y1);
++    if (s == g_primary) { g_frame_seq++; if (hle_dd_primary_hook) hle_dd_primary_hook(); }
++}
++void hle_dd_mark(surf_t *s) { hle_dd_mark_rect(s, -1, -1, -1, -1); }
+ void hle_dd_mode(int *w, int *h, int *bpp) { *w = g_mode_w, *h = g_mode_h, *bpp = g_mode_bpp; }
+ 
+ static void masks(int bpp, uint32_t *r, uint32_t *g, uint32_t *b) {
+@@ -178,6 +183,7 @@ static uint32_t new_surface(int w, int h, int bpp, uint32_t caps, int primary) {
+ }
+ void (*hle_dd_free_hook)(surf_t *s);
+ void (*hle_dd_flip_hook)(surf_t *front, surf_t *back);
++void (*hle_dd_dirty_hook)(surf_t *s, int x0, int y0, int x1, int y1);
+ /* Let go of an attached z-buffer: AddAttachedSurface took a reference. */
+ static void free_surface(surf_t *s);
+ static void release_zbuf(surf_t *s) {
+@@ -386,12 +392,18 @@ static void set_mode(int w, int h, int bpp) {
+ static void dd_SetDisplayMode(void)  { set_mode((int)A32(1), (int)A32(2), (int)A32(3)); RET(DD_OK, 4); }
+ static void dd2_SetDisplayMode(void) { set_mode((int)A32(1), (int)A32(2), (int)A32(3)); RET(DD_OK, 6); }
+ static void dd_WaitForVerticalBlank(void) {              /* (this, flags, event): the next 60 Hz tick */
++#ifdef __vita__
++    /* On PS Vita, vitaGL's eglSwapInterval(2) already paces Flip() to hardware VBlank;
++     * avoid stacking an extra 16 ms nanosleep before Flip(). */
++    RET(DD_OK, 3);
++#else
+     uint32_t now = hle_ticks_ms(), wait = 16 - now % 16;
+     hle_block_begin();
+     struct timespec ts = { 0, (long)wait * 1000000L };
+     nanosleep(&ts, NULL);
+     hle_block_end();
+     RET(DD_OK, 3);
++#endif
+ }
+ static void dd2_GetAvailableVidMem(void) {               /* (this, &caps, &total, &free) */
+     if (A32(2)) MEM32(A32(2)) = 256u << 20;
+@@ -484,12 +496,16 @@ uint32_t (*hle_dd_qi_hook)(const uint8_t *iid);
+  * once, pumping messages or not. A presenter that wants the same hears of
+  * each change here (screen.c). */
+ void (*hle_dd_primary_hook)(void);
+-static void mark(surf_t *d) {
++static void mark_rect(surf_t *d, int x0, int y0, int x1, int y1) {
+     d->gen++;
++    if (hle_dd_dirty_hook) hle_dd_dirty_hook(d, x0, y0, x1, y1);
+     if (d != g_primary) return;
+     g_frame_seq++;
+     if (hle_dd_primary_hook) hle_dd_primary_hook();
+ }
++static void mark(surf_t *d) {
++    mark_rect(d, -1, -1, -1, -1);
++}
+ 
+ /* The copy: same format at both ends (DirectDraw does not convert either),
+  * clipped to both surfaces, stretched nearest-neighbour when the sizes
+@@ -533,7 +549,7 @@ static void blit(surf_t *d, int dl, int dt, int dr, int db, surf_t *s, int sl, i
+         }
+     }
+     free(tmp);
+-    mark(d);
++    mark_rect(d, dl, dt, dr, db);
+ }
+ static void fill(surf_t *d, int l, int t, int r, int b, uint32_t c) {
+     if (l < 0) l = 0;
+@@ -545,7 +561,7 @@ static void fill(surf_t *d, int l, int t, int r, int b, uint32_t c) {
+         else if (d->bpp == 8) memset(d->px + (size_t)y * (size_t)d->pitch + l, (int)(c & 0xFF), (size_t)(r > l ? r - l : 0));
+         else for (int x = l; x < r; x++) put_px(d, x, y, c);
+     }
+-    mark(d);
++    mark_rect(d, l, t, r, b);
+ }
+ static void sf_Blt(void) {                               /* (this, dstRect, src, srcRect, flags, fx) */
+     ACCESS();
+@@ -648,7 +664,13 @@ static void sf_GetDC(void) {
+     ACCESS();
+     surf_t *s = S(A32(0));
+     TOUCH(s);
+-    if (A32(1)) MEM32(A32(1)) = hle_gdi_surface_dc(s->px, s->w, s->h, s->pitch, s->bpp);
++    if (A32(1)) {
++        uint32_t dc = hle_gdi_surface_dc(s->px, s->w, s->h, s->pitch, s->bpp);
++        /* GDI draws into the surface in its own format: a 1555 or 555 texture is
++         * 5-5-5, not the 5-6-5 a 16bpp display would be. */
++        if (s->bpp == 16 && s->gmask == 0x03E0) hle_gdi_dc_set_555(dc, 1);
++        MEM32(A32(1)) = dc;
++    }
+     RET(DD_OK, 2);
+ }
+ static void sf_GetOverlayPosition(void) { RET(DDERR_UNSUPPORTED, 3); }
+@@ -671,12 +693,25 @@ static void sf_Lock(void) {                              /* (this, rect, &desc,
+     put_desc(d, s);
+     if (A32(1)) {
+         int l = (int)MEM32(A32(1)), t = (int)MEM32(A32(1) + 4);
++        int r = (int)MEM32(A32(1) + 8), b = (int)MEM32(A32(1) + 12);
+         MEM32(d + 36) = hle_va(s->px + (size_t)t * (size_t)s->pitch + (size_t)l * (size_t)(s->bpp / 8));
++        if (hle_dd_dirty_hook) hle_dd_dirty_hook(s, l, t, r, b);
++    } else {
++        if (hle_dd_dirty_hook) hle_dd_dirty_hook(s, -1, -1, -1, -1);
+     }
+     s->locks++;
+     RET(DD_OK, 5);
+ }
+-static void sf_ReleaseDC(void) { hle_gdi_release_dc(A32(1)); mark(S(A32(0))); RET(DD_OK, 2); }
++static void sf_ReleaseDC(void) {
++    surf_t *s = S(A32(0));
++    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
++    int dm = hle_gdi_dc_get_dirty(A32(1), &x0, &y0, &x1, &y1);
++    hle_gdi_release_dc(A32(1));
++    if (dm == 1) mark_rect(s, x0, y0, x1, y1);
++    else if (dm != 0) mark(s);
++    else mark(s);
++    RET(DD_OK, 2);
++}
+ static void sf_SetClipper(void) {
+     surf_t *s = S(A32(0));
+     if (A32(1)) MEM32(A32(1) + 4)++;
+@@ -690,6 +725,7 @@ static void sf_SetColorKey(void) {                       /* (this, flags, &key)
+         if (A32(2)) s->ck_src = 1, s->ck_lo = MEM32(A32(2)), s->ck_hi = MEM32(A32(2) + 4);
+         else s->ck_src = 0;
+         s->gen++;
++        if (hle_dd_dirty_hook) hle_dd_dirty_hook(s, -1, -1, -1, -1);
+     }
+     RET(DD_OK, 3);
+ }
+@@ -704,7 +740,8 @@ static void sf_SetPalette(void) {
+ static void sf_Unlock(void) {
+     surf_t *s = S(A32(0));
+     if (s->locks) s->locks--;
+-    mark(s);
++    s->gen++;
++    if (s == g_primary) { g_frame_seq++; if (hle_dd_primary_hook) hle_dd_primary_hook(); }
+     RET(DD_OK, 2);
+ }
+ static void sf_UpdateOverlay(void) { RET(DDERR_UNSUPPORTED, 6); }
+diff --git a/runtime/win32hle/ddraw_int.h b/runtime/win32hle/ddraw_int.h
+index f7cf126..cf87e8f 100644
+--- a/runtime/win32hle/ddraw_int.h
++++ b/runtime/win32hle/ddraw_int.h
+@@ -38,6 +38,7 @@ extern void (*hle_dd_access_hook)(void);
+  * have changed places), so its records follow the pixels. */
+ extern void (*hle_dd_free_hook)(surf_t *s);
+ extern void (*hle_dd_flip_hook)(surf_t *front, surf_t *back);
++extern void (*hle_dd_dirty_hook)(surf_t *s, int x0, int y0, int x1, int y1);
+ /* ...and, set by one, hears of each surface DirectDraw is about to read or
+  * write (to bring its pixels into memory first); may do a blit itself
+  * (returning 1); and may give the presenter the pixels of the primary to
+@@ -48,5 +49,6 @@ extern int (*hle_dd_blit_hook)(surf_t *d, int dl, int dt, int dr, int db, surf_t
+ extern const uint8_t *(*hle_dd_frame_hook)(surf_t *primary);   /* NULL: the primary's own pixels */
+ /* Tell the presenter a surface changed (it shows the primary). */
+ void hle_dd_mark(surf_t *s);
++void hle_dd_mark_rect(surf_t *s, int x0, int y0, int x1, int y1);
+ 
+ #endif
+diff --git a/runtime/win32hle/gdidc.c b/runtime/win32hle/gdidc.c
+index db87df8..84bc8a0 100644
+--- a/runtime/win32hle/gdidc.c
++++ b/runtime/win32hle/gdidc.c
+@@ -35,6 +35,7 @@ typedef struct {
+     const uint32_t *ctab;                                /* an 8bpp DIB's colour table, 0x00RRGGBB */
+     uint32_t bmp;                                        /* the bitmap selected into it */
+     int clip, cl, ct, cr, cb;                            /* SelectClipRgn's rectangle, in pixels */
++    int dirty_mode, dx0, dy0, dx1, dy1;                  /* 0=none, 1=bounded rect, 2=full/unknown */
+ } dc_t;
+ #define MAX_DC 4096                      /* Civilization III's jgl keeps one per surface */
+ static dc_t g_dc[MAX_DC], g_saved[MAX_DC];
+@@ -66,6 +67,31 @@ uint32_t hle_gdi_surface_dc(uint8_t *px, int w, int h, int pitch, int bpp) {
+     return d;
+ }
+ void hle_gdi_release_dc(uint32_t h) { dc_t *x = DC(h); if (x) x->used = 0; }
++/* A 16bpp surface DC whose pixels are 5-5-5 (a texture made ARGB 1555 or RGB 555). */
++void hle_gdi_dc_set_555(uint32_t h, int on) { dc_t *x = DC(h); if (x) x->is555 = on != 0; }
++int hle_gdi_dc_get_dirty(uint32_t h, int *x0, int *y0, int *x1, int *y1) {
++    dc_t *x = DC(h);
++    if (!x) return 0;
++    if (x->dirty_mode == 1) {
++        if (x0) *x0 = x->dx0;
++        if (y0) *y0 = x->dy0;
++        if (x1) *x1 = x->dx1;
++        if (y1) *y1 = x->dy1;
++    }
++    return x->dirty_mode;
++}
++static inline void dc_dirty_rect(dc_t *d, int x0, int y0, int x1, int y1) {
++    if (!d || d->dirty_mode == 2 || x1 <= x0 || y1 <= y0) return;
++    if (d->dirty_mode == 0) {
++        d->dirty_mode = 1;
++        d->dx0 = x0; d->dy0 = y0; d->dx1 = x1; d->dy1 = y1;
++    } else {
++        if (x0 < d->dx0) d->dx0 = x0;
++        if (y0 < d->dy0) d->dy0 = y0;
++        if (x1 > d->dx1) d->dx1 = x1;
++        if (y1 > d->dy1) d->dy1 = y1;
++    }
++}
+ 
+ /* The window surface: the pixels a GDI game's window DCs (GetDC, BeginPaint)
+  * draw into, set by the host at the display mode's size. There is one, for
+@@ -202,6 +228,10 @@ static void g_AddFontResourceA(void) {
+ static void g_RemoveFontResourceA(void) { RET(1, 1); }
+ 
+ const char *hle_font_file(const char *face, int bold, int italic) {
++#ifdef __vita__
++    (void)face; (void)bold; (void)italic;
++    return NULL;
++#else
+     static char path[512];
+     for (int i = 0; i < g_nadded; i++) if (!strcasecmp(g_added[i].family, face)) return g_added[i].path;   /* ponytail: one file per face, its style whatever bold asks */
+     const char *family = "Liberation Sans", *style = bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
+@@ -236,6 +266,7 @@ const char *hle_font_file(const char *face, int bold, int italic) {
+              bold && italic ? " Bold Italic" : bold ? " Bold" : italic ? " Italic" : "");
+     if (access(path, R_OK) == 0) return path;
+     return NULL;
++#endif
+ }
+ static font_t *FONT(uint32_t h) {
+     if (h == SYSTEM_FONT || h < FONT_BASE || h - FONT_BASE >= MAX_FONTS || !g_font[h - FONT_BASE].used) {
+@@ -654,6 +685,7 @@ static uint32_t pack(const dc_t *d, uint32_t cr) {       /* COLORREF 0x00BBGGRR
+ }
+ static void put(dc_t *d, int x, int y, uint32_t v) {
+     if (d->clip && (x < d->cl || x >= d->cr || y < d->ct || y >= d->cb)) return;
++    d->dirty_mode = 2;
+     uint8_t *p = d->px + (ptrdiff_t)y * d->pitch + (size_t)x * (size_t)(d->bpp / 8);
+     if (d->bpp == 16) *(uint16_t *)p = (uint16_t)v;
+     else if (d->bpp == 32) *(uint32_t *)p = v;
+@@ -860,6 +892,111 @@ static void blt(dc_t *dst, int dx, int dy, int w, int h, dc_t *src, int sx, int
+     if (!dst || !dst->px || !src || !src->px || w <= 0 || h <= 0) return;
+     int same = src->bpp == dst->bpp && src->is555 == dst->is555 && src->bpp != 8;
+     if (dst->win) g_win_seq++;
++
++    /* Fast row-level path for unscaled 1:1 BitBlt (used heavily for 256x256 texture atlas uploads) */
++    if (sw == w && sh == h) {
++        int x0 = dx, y0 = dy, x1 = dx + w, y1 = dy + h;
++        int cl = dst->clip ? dst->cl : 0;
++        int ct = dst->clip ? dst->ct : 0;
++        int cr = dst->clip ? dst->cr : dst->w;
++        int cb = dst->clip ? dst->cb : dst->h;
++        if (cl < 0) cl = 0;
++        if (ct < 0) ct = 0;
++        if (cr > dst->w) cr = dst->w;
++        if (cb > dst->h) cb = dst->h;
++        if (x0 < cl) { sx += cl - x0; x0 = cl; }
++        if (y0 < ct) { sy += ct - y0; y0 = ct; }
++        if (x1 > cr) x1 = cr;
++        if (y1 > cb) y1 = cb;
++        if (sx < 0) { x0 -= sx; sx = 0; }
++        if (sy < 0) { y0 -= sy; sy = 0; }
++        int cw = x1 - x0, ch = y1 - y0;
++        if (sx + cw > src->w) cw = src->w - sx;
++        if (sy + ch > src->h) ch = src->h - sy;
++        if (cw <= 0 || ch <= 0) {
++            if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
++            return;
++        }
++        dc_dirty_rect(dst, x0, y0, x0 + cw, y0 + ch);
++        if (same && (dst->bpp == 16 || dst->bpp == 32)) {
++            size_t bpp_bytes = (size_t)(dst->bpp / 8);
++            size_t row_bytes = (size_t)cw * bpp_bytes;
++            for (int j = 0; j < ch; j++) {
++                memcpy(dst->px + (ptrdiff_t)(y0 + j) * dst->pitch + (size_t)x0 * bpp_bytes,
++                       src->px + (ptrdiff_t)(sy + j) * src->pitch + (size_t)sx * bpp_bytes,
++                       row_bytes);
++            }
++            if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
++            return;
++        }
++        if (src->bpp == 8 && dst->bpp == 16) {
++            uint16_t lut[256];
++            for (int k = 0; k < 256; k++) lut[k] = (uint16_t)from_rgb(dst, to_rgb(src, (uint32_t)k));
++            for (int j = 0; j < ch; j++) {
++                const uint8_t *sp = src->px + (ptrdiff_t)(sy + j) * src->pitch + sx;
++                uint16_t *dp = (uint16_t *)(dst->px + (ptrdiff_t)(y0 + j) * dst->pitch) + x0;
++                for (int i = 0; i < cw; i++) dp[i] = lut[sp[i]];
++            }
++            if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
++            return;
++        }
++        if (src->bpp == 8 && dst->bpp == 32) {
++            uint32_t lut[256];
++            for (int k = 0; k < 256; k++) lut[k] = to_rgb(src, (uint32_t)k);
++            for (int j = 0; j < ch; j++) {
++                const uint8_t *sp = src->px + (ptrdiff_t)(sy + j) * src->pitch + sx;
++                uint32_t *dp = (uint32_t *)(dst->px + (ptrdiff_t)(y0 + j) * dst->pitch) + x0;
++                for (int i = 0; i < cw; i++) dp[i] = lut[sp[i]];
++            }
++            if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
++            return;
++        }
++        if (src->bpp == 16 && dst->bpp == 16) {
++            int d555 = dst->is555;
++            for (int j = 0; j < ch; j++) {
++                const uint16_t *sp = (const uint16_t *)(src->px + (ptrdiff_t)(sy + j) * src->pitch) + sx;
++                uint16_t *dp = (uint16_t *)(dst->px + (ptrdiff_t)(y0 + j) * dst->pitch) + x0;
++                if (d555) {
++                    /* 565 -> 555 */
++                    for (int i = 0; i < cw; i++) {
++                        uint16_t v = sp[i];
++                        dp[i] = (uint16_t)(((v >> 1) & 0x7FE0u) | (v & 0x001Fu));
++                    }
++                } else {
++                    /* 555 -> 565 */
++                    for (int i = 0; i < cw; i++) {
++                        uint16_t v = sp[i];
++                        uint16_t g = (uint16_t)((v >> 5) & 31u);
++                        dp[i] = (uint16_t)(((v & 0x7C00u) << 1) | ((g << 1 | (g >> 4)) << 5) | (v & 0x001Fu));
++                    }
++                }
++            }
++            if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
++            return;
++        }
++        if (src->bpp == 32 && dst->bpp == 16) {
++            int d555 = dst->is555;
++            for (int j = 0; j < ch; j++) {
++                const uint32_t *sp = (const uint32_t *)(src->px + (ptrdiff_t)(sy + j) * src->pitch) + sx;
++                uint16_t *dp = (uint16_t *)(dst->px + (ptrdiff_t)(y0 + j) * dst->pitch) + x0;
++                if (d555) {
++                    for (int i = 0; i < cw; i++) {
++                        uint32_t c = sp[i];
++                        dp[i] = (uint16_t)((((c >> 19) & 31u) << 10) | (((c >> 11) & 31u) << 5) | ((c >> 3) & 31u));
++                    }
++                } else {
++                    for (int i = 0; i < cw; i++) {
++                        uint32_t c = sp[i];
++                        dp[i] = (uint16_t)((((c >> 19) & 31u) << 11) | (((c >> 10) & 63u) << 5) | ((c >> 3) & 31u));
++                    }
++                }
++            }
++            if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
++            return;
++        }
++    }
++
++    dc_dirty_rect(dst, dx < 0 ? 0 : dx, dy < 0 ? 0 : dy, dx + w > dst->w ? dst->w : dx + w, dy + h > dst->h ? dst->h : dy + h);
+     for (int j = 0; j < h; j++) {
+         int py = dy + j; if (py < 0 || py >= dst->h) continue;
+         int sj = sy + (sh == h ? j : j * sh / h); if (sj < 0 || sj >= src->h) continue;
+diff --git a/runtime/win32hle/guest_mem.c b/runtime/win32hle/guest_mem.c
+index fb5e250..8a18fb2 100644
+--- a/runtime/win32hle/guest_mem.c
++++ b/runtime/win32hle/guest_mem.c
+@@ -20,7 +20,11 @@
+ #include <string.h>
+ #include <pthread.h>
+ #include <unistd.h>
++#ifdef __vita__
++#include <psp2/kernel/sysmem.h>
++#else
+ #include <sys/mman.h>
++#endif
+ #include "win32hle.h"
+ 
+ #ifndef MAP_FIXED_NOREPLACE
+@@ -139,12 +143,34 @@ void *hle_heap_realloc(void *u, uint32_t n, int zero) {
+ #else
+ /* =============================================================== based */
+ 
++#ifdef __vita__
++/* PS Vita: 32-bit ARMv7 with ~256 MB user RAM. We reserve one contiguous
++ * user RW MemBlock and map guest VAs [VITA_GUEST_LO, VITA_GUEST_LO + size)
++ * linearly into it via g_mem_base = base - VITA_GUEST_LO. */
++#define VITA_GUEST_LO  0x003F0000u     /* just below PE ImageBase 0x00400000 */
++#define SPAN           0x100000000ull
++#define ANY_LO         0x00C00000u     /* safely above Bio3_PC.exe end (0x00A67000) */
++#define ANY_HI         hle_vm_any_hi
++#define SHIM_LO        0x7F000000u
++#define SHIM_HI        0x80000000u
++#define MAX_RANGES     4096
++
++static SceUID g_vita_mem_uid = -1;
++static uint8_t *g_vita_base;
++static uint32_t g_vita_size;
++
++int hle_vita_in_guest(const void *p) {
++    uintptr_t a = (uintptr_t)p, b = (uintptr_t)g_vita_base;
++    return g_vita_base && a >= b && a < b + g_vita_size;
++}
++#else
+ #define SPAN      0x100000000ull       /* the guest's whole 32-bit space */
+ #define ANY_LO    0x10000000u          /* "anywhere" starts above the images */
+ #define ANY_HI    hle_vm_any_hi        /* under GetSystemInfo's highest application address */
+ #define SHIM_LO   0x7F000000u          /* host_lite.c's synthetic import VAs: never mapped */
+ #define SHIM_HI   0x80000000u
+ #define MAX_RANGES 8192
++#endif
+ 
+ static pthread_mutex_t g_mem_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct { uint64_t lo, hi; } g_rng[MAX_RANGES];   /* reserved, sorted by lo */
+@@ -157,6 +183,26 @@ uint32_t hle_va_bad(const void *p) {
+ }
+ 
+ static void mem_init_once(void) {
++#ifdef __vita__
++    g_host_page = 4096;
++    static const uint32_t try_sizes[] = { 96u << 20, 80u << 20, 64u << 20, 48u << 20 };
++    void *p = NULL;
++    for (size_t i = 0; i < sizeof try_sizes / sizeof try_sizes[0]; i++) {
++        SceUID uid = sceKernelAllocMemBlock("re3_guest", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, try_sizes[i], NULL);
++        if (uid >= 0 && sceKernelGetMemBlockBase(uid, &p) >= 0 && p) {
++            g_vita_mem_uid = uid;
++            g_vita_base = (uint8_t *)p;
++            g_vita_size = try_sizes[i];
++            break;
++        }
++        if (uid >= 0) sceKernelFreeMemBlock(uid);
++    }
++    if (!g_vita_base) hle_fatal("cannot allocate Vita guest MemBlock");
++    g_mem_base = (ptrdiff_t)((uintptr_t)g_vita_base - (uintptr_t)VITA_GUEST_LO);
++    hle_vm_any_hi = VITA_GUEST_LO + g_vita_size;
++    fprintf(stderr, "[vita] guest memory: %u MB at %p (VA %08X..%08X)\n",
++            g_vita_size >> 20, (void *)g_vita_base, VITA_GUEST_LO, hle_vm_any_hi);
++#else
+     g_host_page = (size_t)getpagesize();
+     /* Nothing is accessible until reserved, page zero included: a guest NULL
+      * (or a VA nobody handed out) faults, as it would on Windows. */
+@@ -177,18 +223,25 @@ static void mem_init_once(void) {
+     if (p == MAP_FAILED) hle_fatal("cannot reserve the guest's 4 GB");
+ #endif
+     g_mem_base = (ptrdiff_t)p;
++#endif
+ }
+ void hle_mem_init(void) {
+     static pthread_once_t once = PTHREAD_ONCE_INIT;
+     pthread_once(&once, mem_init_once);
+ }
+ 
+-static uint8_t *host(uint32_t va) { return (uint8_t *)g_mem_base + va; }
++static uint8_t *host(uint32_t va) { return (uint8_t *)((uintptr_t)va + (uintptr_t)g_mem_base); }
+ 
+ /* Fresh zero pages over [va, va+size), host-page aligned, with prot. */
+ static int remap(uint32_t va, uint64_t size, int prot) {
++#ifdef __vita__
++    if (va < VITA_GUEST_LO || (uint64_t)va + size > (uint64_t)VITA_GUEST_LO + g_vita_size) return -1;
++    if (prot) memset(host(va), 0, (size_t)size);
++    return 0;
++#else
+     void *p = mmap(host(va), (size_t)size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | (prot ? 0 : MAP_NORESERVE), -1, 0);
+     return p == (void *)host(va) ? 0 : -1;
++#endif
+ }
+ 
+ static int overlaps(uint64_t lo, uint64_t hi) {
+@@ -230,10 +283,17 @@ static uint32_t vm_reserve_locked(uint32_t va, uint32_t size) {
+         lo = find_gap((uint32_t)n);
+         if (!lo) return 0;
+         hi = lo + n;
++#ifdef __vita__
++    } else if (lo < VITA_GUEST_LO || hi > (uint64_t)VITA_GUEST_LO + g_vita_size || overlaps(lo, hi)) {
++        return 0;
++    }
++    if (g_nrng >= MAX_RANGES || remap((uint32_t)lo, hi - lo, 1)) return 0;
++#else
+     } else if (lo < GRAN || hi > SPAN || overlaps(lo, hi)) {
+         return 0;                                         /* page zero stays unmapped */
+     }
+     if (g_nrng >= MAX_RANGES || remap((uint32_t)lo, hi - lo, PROT_READ | PROT_WRITE)) return 0;
++#endif
+     add_range(lo, hi);
+     return (uint32_t)lo;
+ }
+@@ -251,7 +311,11 @@ uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
+ static void vm_release_locked(uint32_t va) {
+     for (int i = 0; i < g_nrng; i++) {
+         if (g_rng[i].lo != va) continue;
++#ifdef __vita__
++        remap((uint32_t)g_rng[i].lo, g_rng[i].hi - g_rng[i].lo, 0);
++#else
+         remap((uint32_t)g_rng[i].lo, g_rng[i].hi - g_rng[i].lo, PROT_NONE);
++#endif
+         memmove(&g_rng[i], &g_rng[i + 1], sizeof g_rng[0] * (size_t)(g_nrng - i - 1));
+         g_nrng--;
+         return;
+@@ -267,12 +331,16 @@ void hle_vm_release(uint32_t va, uint32_t size) {
+ /* Decommit: the range reads as zero when touched again. Whole host pages are
+  * replaced (dropping their memory); the partial ones at either end cleared. */
+ void hle_vm_zero(uint32_t va, uint32_t size) {
++#ifdef __vita__
++    memset(host(va), 0, size);
++#else
+     uint64_t lo = va, hi = (uint64_t)va + size;
+     uint64_t plo = (lo + g_host_page - 1) & ~(uint64_t)(g_host_page - 1), phi = hi & ~(uint64_t)(g_host_page - 1);
+     if (plo >= phi) { memset(host(va), 0, size); return; }
+     memset(host((uint32_t)lo), 0, (size_t)(plo - lo));
+     remap((uint32_t)plo, phi - plo, PROT_READ | PROT_WRITE);
+     memset(host((uint32_t)phi), 0, (size_t)(hi - phi));
++#endif
+ }
+ 
+ /* ---- the heap ----
+@@ -494,7 +562,9 @@ int hle_guest_format(char *out, size_t n, const char *fmt, uint32_t args) {
+ 
+ uint32_t hle_guest_str_or_atom(const char *s) {
+     if ((uintptr_t)s < 0x10000u) return (uint32_t)(uintptr_t)s;
+-#ifndef HLE_FLAT
++#ifdef __vita__
++    if (!hle_vita_in_guest(s)) return hle_scratch_copy(s, (uint32_t)strlen(s) + 1);
++#elif !defined(HLE_FLAT)
+     uintptr_t off = (uintptr_t)s - (uintptr_t)g_mem_base;
+     if ((uint64_t)off >> 32) return hle_scratch_copy(s, (uint32_t)strlen(s) + 1);
+ #endif
+diff --git a/runtime/win32hle/hle_path.c b/runtime/win32hle/hle_path.c
+index 436a89e..4ac188c 100644
+--- a/runtime/win32hle/hle_path.c
++++ b/runtime/win32hle/hle_path.c
+@@ -34,11 +34,27 @@
+ 
+ static char *g_drive[26];
+ 
++#ifdef __vita__
++static char *vita_dup_root(const char *s) {
++    if (!s) return NULL;
++    char *r = strdup(s);
++    if (!r) return NULL;
++    size_t l = strlen(r);
++    while (l > 1 && r[l - 1] == '/' && r[l - 2] != ':') r[--l] = 0;
++    return r;
++}
++static int is_vita_abs(const char *p) { return p && (p[0] == '/' || strchr(p, ':') != NULL); }
++#endif
++
+ void hle_set_drive(char letter, const char *host_root) {
+     int i = (letter | 0x20) - 'a';
+     if (i < 0 || i >= 26) return;
+     free(g_drive[i]);
++#ifdef __vita__
++    g_drive[i] = vita_dup_root(host_root);
++#else
+     g_drive[i] = host_root ? realpath(host_root, NULL) : NULL;
++#endif
+ }
+ 
+ static const char *drive_root(int i) {
+@@ -92,7 +108,11 @@ static int dir_find(const char *dir, const char *want, char *name, size_t n, int
+             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+             if (cnt == cap) ents = (dent_t *)realloc(ents, sizeof *ents * (size_t)(cap *= 2));
+             ents[cnt].name = strdup(e->d_name);
++#ifdef __vita__
++            int t = -1;
++#else
+             int t = e->d_type == DT_DIR ? 1 : e->d_type == DT_UNKNOWN ? -1 : 0;
++#endif
+             if (t < 0) {
+                 char full[1024];
+                 struct stat st;
+@@ -173,15 +193,24 @@ static char *g_overlay_base, *g_overlay;
+ 
+ void hle_set_overlay(const char *base, const char *overlay) {
+     free(g_overlay_base), free(g_overlay);
++#ifdef __vita__
++    g_overlay_base = base && overlay ? vita_dup_root(base) : NULL;
++    g_overlay = base && overlay ? vita_dup_root(overlay) : NULL;
++#else
+     g_overlay_base = base && overlay ? realpath(base, NULL) : NULL;
+     g_overlay = base && overlay ? realpath(overlay, NULL) : NULL;
++#endif
+     if (!g_overlay_base || !g_overlay) free(g_overlay_base), free(g_overlay), g_overlay_base = g_overlay = NULL;
+ }
+ 
+ /* host as an absolute path, if it is relative (to the cwd). */
+ static void absolute(const char *host, char *out, size_t n) {
+     char cwd[768];
++#ifdef __vita__
++    if (is_vita_abs(host) || !getcwd(cwd, sizeof cwd)) snprintf(out, n, "%s", host);
++#else
+     if (host[0] == '/' || !getcwd(cwd, sizeof cwd)) snprintf(out, n, "%s", host);
++#endif
+     else snprintf(out, n, "%s/%s", cwd, strcmp(host, ".") ? host : "");
+     size_t l = strlen(out);
+     while (l > 1 && out[l - 1] == '/') out[--l] = 0;
+@@ -306,6 +335,16 @@ static int host_path_plain(const char *guest, char *out, size_t n) {
+         anchor = root && *root ? root : "/";
+         snprintf(out, n, "%s", anchor);
+         while (*p == '\\' || *p == '/') p++;
++#ifdef __vita__
++    } else {
++        /* Vita newlib chdir/cwd is not reliable across ux0:, so relative paths
++         * anchor to C: (the game directory) when mapped. */
++        const char *root = drive_root(2);
++        if (root && *root) {
++            anchor = root;
++            snprintf(out, n, "%s", anchor);
++        }
++#endif
+     }
+     while (*p) {
+         const char *e = p;
+@@ -324,6 +363,15 @@ static int host_path_plain(const char *guest, char *out, size_t n) {
+  * drive; otherwise Z: and the whole path. Backslashes. */
+ void hle_guest_path(const char *host, char *out, size_t n) {
+     char abs[1024];
++#ifdef __vita__
++    if (!is_vita_abs(host)) {
++        const char *root = drive_root(2);
++        snprintf(abs, sizeof abs, "%s/%s", root ? root : "", host);
++    } else {
++        snprintf(abs, sizeof abs, "%s", host);
++    }
++    char *real = NULL;
++#else
+     if (host[0] != '/') {
+         char cwd[768];
+         if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
+@@ -332,6 +380,7 @@ void hle_guest_path(const char *host, char *out, size_t n) {
+         snprintf(abs, sizeof abs, "%s", host);
+     }
+     char *real = realpath(abs, NULL);
++#endif
+     const char *h = real ? real : abs;
+     int best = -1;
+     size_t best_len = 0;
+diff --git a/runtime/win32hle/host_lite.c b/runtime/win32hle/host_lite.c
+index 3a536fd..737d0c1 100644
+--- a/runtime/win32hle/host_lite.c
++++ b/runtime/win32hle/host_lite.c
+@@ -170,7 +170,11 @@ static void regs_load(const regs_t *r) {
+ /* A guest thread's stack and simulated TIB. Lifted code reads fs:[n] as
+  * MEM32(g_fs_base + n); the host's own TLS stays separate, so a guest SEH frame
+  * never lands on a chain the host walks. */
++#ifdef __vita__
++#define GUEST_STACK (1u << 20)
++#else
+ #define GUEST_STACK (4u << 20)
++#endif
+ 
+ static uint32_t make_tib(uint32_t lo, uint32_t hi) {
+     uint32_t *t = (uint32_t *)hle_alloc(0x1000);
+@@ -238,7 +242,8 @@ void hle_yield(void) {
+     hle_block_begin();
+     hand_wait(gen);
+     if (g_owner_gen != gen) hle_dbg_handed++; else if (g_waiters) hle_dbg_timeouts++;
+-    hle_block_end();
++    mach_take();
++    regs_load(&g_ms.r);
+ }
+ 
+ /* ------------------------------------------------------------- dispatch
+diff --git a/runtime/win32hle/kernel32.c b/runtime/win32hle/kernel32.c
+index 6d59508..f3ec203 100644
+--- a/runtime/win32hle/kernel32.c
++++ b/runtime/win32hle/kernel32.c
+@@ -23,6 +23,9 @@
+ #ifdef __APPLE__
+ #include <mach-o/dyld.h>   /* _NSGetExecutablePath */
+ #endif
++#ifdef __vita__
++#include <psp2/kernel/processmgr.h>
++#endif
+ 
+ #define HEAP_ZERO_MEMORY            0x00000008u
+ #define HEAP_REALLOC_IN_PLACE_ONLY  0x00000010u
+@@ -46,7 +49,11 @@ static void k_OutputDebugStringA(void){ fprintf(stderr, "[guest] %s", ASTR(0) ?
+ 
+ /* --- process --- */
+ int hle_exe_path(char *out, size_t n) {
+-#ifdef __EMSCRIPTEN__
++#ifdef __vita__
++    if (n < 24) return 0;
++    snprintf(out, n, "ux0:data/re3/Bio3_PC.exe");
++    return 1;
++#elif defined(__EMSCRIPTEN__)
+     /* no program file: a name in the browser's saved folder (src/web/web.c),
+      * so a host keeps its settings beside it as it would beside the program */
+     struct stat st;
+@@ -72,7 +79,9 @@ void hle_set_command_line(const char *cmdline) { g_cmdline = cmdline; }
+ 
+ /* A host may want to close a recording or a window before the process goes. */
+ void (*hle_on_exit)(int code);
+-#ifdef __EMSCRIPTEN__
++#ifdef __vita__
++#define HLE_LEAVE(code) sceKernelExitProcess(code)
++#elif defined(__EMSCRIPTEN__)
+ /* From the game's thread (a pthread) only exit() reaches the page: _exit
+  * asks the page's thread to quit while it still holds the runtime alive for
+  * this one, so nothing happens. */
+@@ -366,12 +375,87 @@ static void k_InterlockedExchangeAdd(void) { RET(__sync_fetch_and_add((volatile
+ static void k_InterlockedCompareExchange(void) { RET(__sync_val_compare_and_swap((volatile uint32_t *)APTR(0), A32(2), A32(1)), 3); }
+ 
+ /* --- events, mutexes, semaphores, waits --- */
+-typedef struct { int manual, signaled; } hevent;
+-typedef struct { uint32_t owner, count; } hmutex;
+-typedef struct { int32_t count, max; } hsem;
++typedef struct {
++    int manual;
++    volatile int signaled;
++    volatile int waiters;        /* multi-object waiters on g_wait_cv */
++    volatile int single_waiters; /* single-object waiters on own cv */
++    volatile int closed;
++    volatile int refs;
++    pthread_mutex_t mx;
++    pthread_cond_t  cv;
++} hevent;
++typedef struct { uint32_t owner, count; volatile int waiters; } hmutex;
++typedef struct { int32_t count, max; volatile int waiters; } hsem;
+ typedef struct { char name[128]; uint32_t h; } named_t;
+ static named_t g_named[64];
+ 
++static void event_release(hevent *e) {
++    if (__sync_sub_and_fetch(&e->refs, 1) == 0) {
++        pthread_cond_destroy(&e->cv);
++        pthread_mutex_destroy(&e->mx);
++        free(e);
++    }
++}
++
++static void close_event(void *o) {
++    hevent *e = (hevent *)o;
++    pthread_mutex_lock(&e->mx);
++    e->closed = 1;
++    if (e->single_waiters > 0) pthread_cond_broadcast(&e->cv);
++    pthread_mutex_unlock(&e->mx);
++    event_release(e);
++}
++
++/* Condition variable so sleeping WaitForSingleObject/MultipleObjects threads
++ * wake immediately on SetEvent/ReleaseMutex/ReleaseSemaphore instead of
++ * polling usleep(200) 5000 times/sec and stalling the render thread on g_mach.
++ * Per-object waiters counters avoid waking unrelated worker threads on every
++ * uncontended SetEvent/ReleaseMutex (eliminates thundering-herd syscalls). */
++static pthread_mutex_t g_wait_mx = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t  g_wait_cv = PTHREAD_COND_INITIALIZER;
++static volatile unsigned g_wait_seq;
++static volatile int g_wait_waiters;
++
++void hle_wait_wake(void) {
++    __sync_add_and_fetch(&g_wait_seq, 1u);
++    if (__builtin_expect(g_wait_waiters == 0, 1)) return;
++    pthread_mutex_lock(&g_wait_mx);
++    pthread_cond_broadcast(&g_wait_cv);
++    pthread_mutex_unlock(&g_wait_mx);
++}
++
++static inline void wake_if_waiting(volatile int *obj_waiters) {
++    __sync_add_and_fetch(&g_wait_seq, 1u);
++    if (__builtin_expect(*obj_waiters == 0, 1)) return;
++    pthread_mutex_lock(&g_wait_mx);
++    pthread_cond_broadcast(&g_wait_cv);
++    pthread_mutex_unlock(&g_wait_mx);
++}
++
++static void adjust_obj_waiters(int n, const uint32_t *h, int delta) {
++    for (int i = 0; i < n; i++) {
++        switch (hle_handle_type(h[i])) {
++        case HLE_H_EVENT: {
++            hevent *e = (hevent *)hle_handle_obj(h[i], HLE_H_EVENT);
++            if (e) __sync_add_and_fetch(&e->waiters, delta);
++            break;
++        }
++        case HLE_H_MUTEX: {
++            hmutex *m = (hmutex *)hle_handle_obj(h[i], HLE_H_MUTEX);
++            if (m) __sync_add_and_fetch(&m->waiters, delta);
++            break;
++        }
++        case HLE_H_SEMAPHORE: {
++            hsem *s = (hsem *)hle_handle_obj(h[i], HLE_H_SEMAPHORE);
++            if (s) __sync_add_and_fetch(&s->waiters, delta);
++            break;
++        }
++        default: break;
++        }
++    }
++}
++
+ static uint32_t named_find(const char *name) {
+     for (int i = 0; name && i < 64; i++) if (g_named[i].h && !strcmp(g_named[i].name, name)) return g_named[i].h;
+     return 0;
+@@ -383,21 +467,47 @@ static void free_obj(void *o) { free(o); }
+ 
+ static void k_CreateEventA(void) {                       /* (sa, manual, initial, name) */
+     static int closer;
+-    if (!closer) hle_handle_set_closer(HLE_H_EVENT, free_obj), closer = 1;
++    if (!closer) hle_handle_set_closer(HLE_H_EVENT, close_event), closer = 1;
+     uint32_t h = named_find(ASTR(3));
+     if (h) { g_last_error = ERROR_ALREADY_EXISTS; RET(h, 4); }
+     hevent *e = (hevent *)calloc(1, sizeof *e);
+-    e->manual = A32(1) != 0, e->signaled = A32(2) != 0;
++    e->manual = A32(1) != 0, e->signaled = A32(2) != 0, e->refs = 1;
++    pthread_mutex_init(&e->mx, NULL);
++    pthread_cond_init(&e->cv, NULL);
+     h = hle_handle_alloc(HLE_H_EVENT, e);
+     named_add(ASTR(3), h);
+     g_last_error = 0;
+     RET(h, 4);
+ }
+-void hle_set_event(uint32_t h) { hevent *e = (hevent *)hle_handle_obj(h, HLE_H_EVENT); if (e) e->signaled = 1; }
++static inline void signal_event_obj(hevent *e) {
++    pthread_mutex_lock(&e->mx);
++    e->signaled = 1;
++    if (e->single_waiters > 0) {
++        if (e->manual) pthread_cond_broadcast(&e->cv);
++        else           pthread_cond_signal(&e->cv);
++    }
++    pthread_mutex_unlock(&e->mx);
++    wake_if_waiting(&e->waiters);
++}
++void hle_set_event(uint32_t h) { hevent *e = (hevent *)hle_handle_obj(h, HLE_H_EVENT); if (e) signal_event_obj(e); }
+ static void k_OpenEventA(void) { uint32_t h = named_find(ASTR(2)); if (!h) g_last_error = 2; RET(h, 3); }
+-static void k_SetEvent(void)   { hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT); if (e) e->signaled = 1; RET(e ? 1u : 0u, 1); }
+-static void k_ResetEvent(void) { hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT); if (e) e->signaled = 0; RET(e ? 1u : 0u, 1); }
+-static void k_PulseEvent(void) { hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT); if (e) e->signaled = 0; RET(e ? 1u : 0u, 1); }
++static void k_SetEvent(void)   { hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT); if (e) signal_event_obj(e); RET(e ? 1u : 0u, 1); }
++static void k_ResetEvent(void) {
++    hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT);
++    if (e) { pthread_mutex_lock(&e->mx); e->signaled = 0; pthread_mutex_unlock(&e->mx); }
++    RET(e ? 1u : 0u, 1);
++}
++static void k_PulseEvent(void) {
++    hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT);
++    if (e) {
++        pthread_mutex_lock(&e->mx);
++        e->signaled = 0;
++        if (e->single_waiters > 0) pthread_cond_broadcast(&e->cv);
++        pthread_mutex_unlock(&e->mx);
++        wake_if_waiting(&e->waiters);
++    }
++    RET(e ? 1u : 0u, 1);
++}
+ 
+ static void k_CreateMutexA(void) {                       /* (sa, initialOwner, name) */
+     static int closer;
+@@ -419,7 +529,7 @@ static void k_OpenMutexA(void) {                         /* (access, inherit, na
+ static void k_ReleaseMutex(void) {
+     hmutex *m = (hmutex *)hle_handle_obj(A32(0), HLE_H_MUTEX);
+     if (!m || m->owner != hle_thread_id()) { g_last_error = 288u; RET(0, 1); }   /* ERROR_NOT_OWNER */
+-    if (--m->count == 0) m->owner = 0;
++    if (--m->count == 0) { m->owner = 0; wake_if_waiting(&m->waiters); }
+     RET(1, 1);
+ }
+ static void k_CreateSemaphoreA(void) {                   /* (sa, initial, max, name) */
+@@ -433,6 +543,7 @@ static void k_ReleaseSemaphore(void) {
+     if (A32(2)) MEM32(A32(2)) = (uint32_t)s->count;
+     s->count += (int32_t)A32(1);
+     if (s->count > s->max) s->count = s->max;
++    wake_if_waiting(&s->waiters);
+     RET(1, 3);
+ }
+ 
+@@ -473,8 +584,64 @@ static int try_take(uint32_t h) {
+  * handle is seen on a later poll, so it counts as signalled then. Invalid on
+  * the first poll is invalid. */
+ uint32_t hle_wait(int n, const uint32_t *h, int all, uint32_t timeout) {
+-    uint32_t start = ticks_ms();
++    /* Fast dedicated per-event wait path for WaitForSingleObject(hEvent, timeout):
++     * wakes ONLY the thread waiting on this exact event (zero thundering herd) and
++     * sleeps with zero 10ms polling timer when timeout == INFINITE. */
++    if (n == 1 && hle_handle_type(h[0]) == HLE_H_EVENT) {
++        hevent *e = (hevent *)hle_handle_obj(h[0], HLE_H_EVENT);
++        if (!e) { g_last_error = ERROR_INVALID_HANDLE; return WAIT_FAILED; }
++        if (e->signaled) {
++            if (!e->manual) e->signaled = 0;
++            return WAIT_OBJECT_0;
++        }
++        if (timeout == 0) return WAIT_TIMEOUT;
++        struct timespec abs_ts;
++        if (timeout != INFINITE) {
++            clock_gettime(CLOCK_REALTIME, &abs_ts);
++            uint64_t ns = (uint64_t)abs_ts.tv_nsec + (uint64_t)timeout * 1000000ull;
++            abs_ts.tv_sec += (time_t)(ns / 1000000000ull);
++            abs_ts.tv_nsec = (long)(ns % 1000000000ull);
++        }
++        __sync_add_and_fetch(&e->refs, 1);
++        for (;;) {
++            hle_block_begin();
++            pthread_mutex_lock(&e->mx);
++            e->single_waiters++;
++            int timed_out = 0;
++            while (!e->signaled && !e->closed) {
++                if (timeout == INFINITE) {
++                    pthread_cond_wait(&e->cv, &e->mx);
++                } else {
++                    if (pthread_cond_timedwait(&e->cv, &e->mx, &abs_ts) != 0) {
++                        timed_out = !e->signaled && !e->closed;
++                        break;
++                    }
++                }
++            }
++            e->single_waiters--;
++            int is_closed = e->closed;
++            pthread_mutex_unlock(&e->mx);
++            hle_block_end();
++            if (is_closed) {
++                event_release(e);
++                return WAIT_OBJECT_0;
++            }
++            if (e->signaled) {
++                if (!e->manual) e->signaled = 0;
++                event_release(e);
++                return WAIT_OBJECT_0;
++            }
++            if (timed_out) {
++                event_release(e);
++                return WAIT_TIMEOUT;
++            }
++        }
++    }
++
++    uint32_t start = 0;
++    int have_start = 0;
+     for (int first = 1;; first = 0) {
++        unsigned seq = __sync_fetch_and_add(&g_wait_seq, 0u);
+         if (all) {
+             int ready = 1;
+             for (int i = 0; i < n; i++) { int r = try_take(h[i]); if (r < 0) return WAIT_FAILED; if (!r) { ready = 0; break; } }
+@@ -486,11 +653,37 @@ uint32_t hle_wait(int n, const uint32_t *h, int all, uint32_t timeout) {
+                 if (r) return WAIT_OBJECT_0 + (uint32_t)i;
+             }
+         }
+-        if (timeout != INFINITE && ticks_ms() - start >= timeout) return WAIT_TIMEOUT;
++        if (timeout == 0) return WAIT_TIMEOUT;
++        uint32_t elapsed = 0;
++        if (timeout != INFINITE) {
++            uint32_t now = ticks_ms();
++            if (!have_start) { start = now; have_start = 1; }
++            elapsed = now - start;
++            if (elapsed >= timeout) return WAIT_TIMEOUT;
++        }
+         hle_block_begin();
+-        usleep(timeout == 0 ? 0 : 200);
++        uint32_t slice_ms = 10u;
++        if (timeout != INFINITE) {
++            uint32_t rem = timeout - elapsed;
++            if (rem < slice_ms) slice_ms = rem;
++            if (slice_ms == 0) slice_ms = 1u;
++        }
++        struct timespec ts;
++        clock_gettime(CLOCK_REALTIME, &ts);
++        ts.tv_nsec += (long)slice_ms * 1000000L;
++        if (ts.tv_nsec >= 1000000000L) {
++            ts.tv_sec += ts.tv_nsec / 1000000000L;
++            ts.tv_nsec %= 1000000000L;
++        }
++        pthread_mutex_lock(&g_wait_mx);
++        __sync_add_and_fetch(&g_wait_waiters, 1);
++        adjust_obj_waiters(n, h, 1);
++        if (__sync_fetch_and_add(&g_wait_seq, 0u) == seq)
++            pthread_cond_timedwait(&g_wait_cv, &g_wait_mx, &ts);
++        adjust_obj_waiters(n, h, -1);
++        __sync_sub_and_fetch(&g_wait_waiters, 1);
++        pthread_mutex_unlock(&g_wait_mx);
+         hle_block_end();
+-        if (timeout == 0) return WAIT_TIMEOUT;
+     }
+ }
+ static void k_WaitForSingleObject(void) { uint32_t h = A32(0); RET(hle_wait(1, &h, 0, A32(1)), 2); }
+diff --git a/runtime/win32hle/kernel32_crt.c b/runtime/win32hle/kernel32_crt.c
+index b4b150c..7536b45 100644
+--- a/runtime/win32hle/kernel32_crt.c
++++ b/runtime/win32hle/kernel32_crt.c
+@@ -34,6 +34,7 @@
+  * handle returns. Never freed: CloseHandle can come while it still runs. */
+ struct thread_arg { uint32_t start, param, tid; volatile int suspend, done; uint32_t code; };
+ static __thread struct thread_arg *t_self;
++extern void hle_wait_wake(void);
+ static void *thread_trampoline(void *p) {
+     struct thread_arg *a = (struct thread_arg *)p;
+     hle_thread_id_adopt(a->tid);                     /* the id CreateThread gave out (PostThreadMessageA) */
+@@ -42,6 +43,7 @@ static void *thread_trampoline(void *p) {
+     uint32_t args[1] = { a->param };
+     a->code = hle_call_guest(a->start, 1, args);
+     a->done = 1;
++    hle_wait_wake();
+     return NULL;
+ }
+ static void k_CreateThread(void) {             /* (sa, stack, start, param, flags, &tid) */
+@@ -50,8 +52,28 @@ static void k_CreateThread(void) {             /* (sa, stack, start, param, flag
+     a->tid = hle_thread_id_new();
+     uint32_t h = hle_handle_alloc(HLE_H_THREAD, a);
+     pthread_t t;
++#ifdef __vita__
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setstacksize(&attr, 2u << 20);
++    int rc = h ? pthread_create(&t, &attr, thread_trampoline, a) : -1;
++    pthread_attr_destroy(&attr);
++    if (!h || rc != 0) { if (h) hle_handle_close(h); free(a); RET(0, 6); }
++#else
+     if (!h || pthread_create(&t, NULL, thread_trampoline, a) != 0) { if (h) hle_handle_close(h); free(a); RET(0, 6); }
++#endif
+     pthread_detach(t);
++#ifdef __vita__
++    {
++        static int n_logged;
++        if (n_logged < 4) {
++            n_logged++;
++            fprintf(stderr, "[thread] CreateThread #%d start=0x%08X tid=%u suspend=%d\n",
++                    n_logged, a->start, a->tid, a->suspend);
++            fflush(stderr);
++        }
++    }
++#endif
+     uint32_t ptid = A32(5); if (ptid) MEM32(ptid) = a->tid;
+     RET(h, 6);
+ }
+@@ -66,6 +88,7 @@ static void k_ResumeThread(void) {
+  * will never hand it back), then the thread ends where it stands. */
+ static void k_ExitThread(void) {
+     if (t_self) t_self->code = A32(0), t_self->done = 1;
++    hle_wait_wake();
+     hle_block_begin();
+     pthread_exit(NULL);
+ }
+diff --git a/runtime/win32hle/kernel32_ext.c b/runtime/win32hle/kernel32_ext.c
+index 8ec90c5..4408f4c 100644
+--- a/runtime/win32hle/kernel32_ext.c
++++ b/runtime/win32hle/kernel32_ext.c
+@@ -19,13 +19,36 @@
+ #include <unistd.h>
+ #include <sys/stat.h>
+ #include <sys/statvfs.h>
++#ifndef __vita__
+ #include <sys/mman.h>
++#endif
+ #include "win32hle.h"
+ 
+ #ifdef __APPLE__                 /* struct stat's times by their BSD names */
+ #define st_mtim st_mtimespec
+ #define st_atim st_atimespec
+ #endif
++#ifdef __vita__
++#define STAT_MTIME_SEC(st)  ((st).st_mtime)
++#define STAT_MTIME_NSEC(st) (0L)
++#define STAT_ATIME_SEC(st)  ((st).st_atime)
++#define STAT_ATIME_NSEC(st) (0L)
++static time_t vita_timegm(const struct tm *tm) {
++    static const int mdays[12] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
++    int y = tm->tm_year + 1900, m = tm->tm_mon;
++    int64_t days = (int64_t)(y - 1970) * 365 + (y - 1969) / 4 - (y - 1901) / 100 + (y - 1601) / 400;
++    if (m >= 0 && m < 12) days += mdays[m];
++    if (m > 1 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) days++;
++    days += tm->tm_mday - 1;
++    return (time_t)(days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec);
++}
++#define timegm(t) vita_timegm(t)
++#else
++#define STAT_MTIME_SEC(st)  ((st).st_mtim.tv_sec)
++#define STAT_MTIME_NSEC(st) ((st).st_mtim.tv_nsec)
++#define STAT_ATIME_SEC(st)  ((st).st_atim.tv_sec)
++#define STAT_ATIME_NSEC(st) ((st).st_atim.tv_nsec)
++#endif
+ 
+ #define INVALID_HANDLE  0xFFFFFFFFu
+ #define ERROR_FILE_NOT_FOUND    2u
+@@ -54,8 +77,40 @@ static uint32_t errno_to_win(int e) {
+ }
+ 
+ /* ---- file objects ---- */
+-typedef struct { int fd; } hfile;
+-static void file_closer(void *o) { hfile *f = (hfile *)o; if (f->fd > 2) close(f->fd); free(f); }
++#define HFILE_RA_SZ    131072u
++#define HFILE_RA_SLOTS 8
++typedef struct {
++    int64_t  off;
++    uint32_t len;
++    uint32_t tick;
++    uint8_t *buf;
++} hfile_ra_t;
++typedef struct {
++    int fd;
++    int cached;
++    int64_t pos;
++    int64_t size;
++    uint32_t tick;
++    hfile_ra_t ra[HFILE_RA_SLOTS];
++} hfile;
++
++static void hfile_disable_cache(hfile *f) {
++    if (!f || !f->cached) return;
++    lseek(f->fd, (off_t)f->pos, SEEK_SET);
++    f->cached = 0;
++    for (int i = 0; i < HFILE_RA_SLOTS; i++) {
++        free(f->ra[i].buf);
++        f->ra[i].buf = NULL;
++        f->ra[i].len = 0;
++    }
++}
++
++static void file_closer(void *o) {
++    hfile *f = (hfile *)o;
++    if (f->fd > 2) close(f->fd);
++    for (int i = 0; i < HFILE_RA_SLOTS; i++) free(f->ra[i].buf);
++    free(f);
++}
+ 
+ /* The standard handles (kernel32_crt.c's GetStdHandle) are 0x11..0x13. */
+ static int fd_of(uint32_t h) {
+@@ -66,13 +121,24 @@ static int fd_of(uint32_t h) {
+     return f ? f->fd : -1;
+ }
+ 
+-int hle_file_fd(uint32_t h) { return fd_of(h); }   /* a file HANDLE's descriptor, for a host (Bink reads the game's) */
++int hle_file_fd(uint32_t h) { /* a file HANDLE's descriptor, for a host (Bink reads the game's) */
++    hfile *f = (hfile *)hle_handle_obj(h, HLE_H_FILE);
++    if (f && f->cached) hfile_disable_cache(f);
++    return fd_of(h);
++}
+ 
+-static uint32_t new_file(int fd) {
++static uint32_t new_file(int fd, int allow_cache) {
+     static int closer_set;
+     if (!closer_set) hle_handle_set_closer(HLE_H_FILE, file_closer), closer_set = 1;
+-    hfile *f = (hfile *)malloc(sizeof *f);
++    hfile *f = (hfile *)calloc(1, sizeof *f);
+     f->fd = fd;
++    if (allow_cache) {
++        struct stat st;
++        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
++            f->cached = 1;
++            f->size = (int64_t)st.st_size;
++        }
++    }
+     uint32_t h = hle_handle_alloc(HLE_H_FILE, f);
+     if (!h) { close(fd); free(f); return INVALID_HANDLE; }
+     return h;
+@@ -145,15 +211,88 @@ static void k_CreateFileA(void) {
+     if (fd < 0) { hle_set_last_error(errno_to_win(errno)); RET(INVALID_HANDLE, 7); }
+     if ((fl & O_CREAT) && !exists) hle_path_changed();
+     hle_set_last_error(exists && (disp == 2 || disp == 4) ? ERROR_ALREADY_EXISTS : 0);
+-    RET(new_file(fd), 7);
++    int allow_cache = ((fl & O_ACCMODE) != O_WRONLY) && !(fl & (O_CREAT | O_TRUNC));
++    RET(new_file(fd, allow_cache), 7);
+ }
+ 
+ static void k_ReadFile(void) {                           /* (h,buf,n,&read,ovl) */
+-    int fd = fd_of(A32(0));
++    uint32_t h = A32(0);
++    hfile *f = (hfile *)hle_handle_obj(h, HLE_H_FILE);
++    int fd = f ? f->fd : fd_of(h);
+     uint8_t *buf = (uint8_t *)APTR(1);
+     uint32_t n = A32(2), *pr = (uint32_t *)APTR(3), got = 0;
+     if (pr) *pr = 0;
+     if (fd < 0) { hle_set_last_error(ERROR_INVALID_HANDLE); RET(0, 5); }
++    if (f && f->cached) {
++        while (got < n) {
++            int hit = -1;
++            for (int i = 0; i < HFILE_RA_SLOTS; i++) {
++                if (f->ra[i].buf && f->ra[i].len &&
++                    f->pos >= f->ra[i].off && f->pos < f->ra[i].off + (int64_t)f->ra[i].len) {
++                    hit = i;
++                    break;
++                }
++            }
++            if (hit >= 0) {
++                hfile_ra_t *s = &f->ra[hit];
++                s->tick = ++f->tick;
++                uint32_t off = (uint32_t)(f->pos - s->off);
++                uint32_t avail = s->len - off;
++                uint32_t take = (n - got < avail) ? (n - got) : avail;
++                memcpy(buf + got, s->buf + off, take);
++                got += take;
++                f->pos += take;
++                continue;
++            }
++            if (f->pos >= f->size) break;
++            uint32_t rem = n - got;
++            if (rem >= HFILE_RA_SZ) {
++                if (lseek(fd, (off_t)f->pos, SEEK_SET) < 0) break;
++                while (got < n) {
++                    ssize_t r = read(fd, buf + got, n - got);
++                    if (r < 0 && errno == EINTR) continue;
++                    if (r <= 0) break;
++                    got += (uint32_t)r;
++                    f->pos += r;
++                }
++                break;
++            }
++            int vic = 0;
++            for (int i = 0; i < HFILE_RA_SLOTS; i++) {
++                if (!f->ra[i].buf) { vic = i; break; }
++                if (f->ra[i].tick < f->ra[vic].tick) vic = i;
++            }
++            hfile_ra_t *s = &f->ra[vic];
++            if (!s->buf) s->buf = (uint8_t *)malloc(HFILE_RA_SZ);
++            if (!s->buf) {
++                if (lseek(fd, (off_t)f->pos, SEEK_SET) >= 0) {
++                    while (got < n) {
++                        ssize_t r = read(fd, buf + got, n - got);
++                        if (r < 0 && errno == EINTR) continue;
++                        if (r <= 0) break;
++                        got += (uint32_t)r;
++                        f->pos += r;
++                    }
++                }
++                break;
++            }
++            int64_t base = f->pos & ~(int64_t)(HFILE_RA_SZ - 1u);
++            if (lseek(fd, (off_t)base, SEEK_SET) < 0) break;
++            uint32_t filled = 0;
++            while (filled < HFILE_RA_SZ) {
++                ssize_t r = read(fd, s->buf + filled, HFILE_RA_SZ - filled);
++                if (r < 0 && errno == EINTR) continue;
++                if (r <= 0) break;
++                filled += (uint32_t)r;
++            }
++            s->off = base;
++            s->len = filled;
++            s->tick = ++f->tick;
++            if (f->pos >= base + (int64_t)filled) break;
++        }
++        if (pr) *pr = got;
++        RET(1, 5);
++    }
+     while (got < n) {
+         ssize_t r = read(fd, buf + got, n - got);
+         if (r < 0 && errno == EINTR) continue;
+@@ -164,7 +303,10 @@ static void k_ReadFile(void) {                           /* (h,buf,n,&read,ovl)
+     RET(1, 5);                                           /* EOF is success with 0 read */
+ }
+ static void k_WriteFile(void) {                          /* (h,buf,n,&written,ovl) */
+-    int fd = fd_of(A32(0));
++    uint32_t h = A32(0);
++    hfile *f = (hfile *)hle_handle_obj(h, HLE_H_FILE);
++    if (f && f->cached) hfile_disable_cache(f);
++    int fd = f ? f->fd : fd_of(h);
+     const uint8_t *buf = (const uint8_t *)APTR(1);
+     uint32_t n = A32(2), *pw = (uint32_t *)APTR(3), put = 0;
+     if (pw) *pw = 0;
+@@ -179,10 +321,20 @@ static void k_WriteFile(void) {                          /* (h,buf,n,&written,ov
+     RET(put == n ? 1u : 0u, 5);
+ }
+ static void k_SetFilePointer(void) {                     /* (h,dist,&distHigh,method) -> new pos */
+-    int fd = fd_of(A32(0));
++    uint32_t h = A32(0);
++    hfile *f = (hfile *)hle_handle_obj(h, HLE_H_FILE);
++    int fd = f ? f->fd : fd_of(h);
+     int64_t dist = (int32_t)A32(1);
+     uint32_t *hi = (uint32_t *)APTR(2), method = A32(3);
+     if (hi) dist = (int64_t)(((uint64_t)*hi << 32) | A32(1));
++    if (f && f->cached) {
++        int64_t target = method == 1 ? (f->pos + dist) : method == 2 ? (f->size + dist) : dist;
++        if (target < 0) { hle_set_last_error(131u /* NEGATIVE_SEEK */); RET(INVALID_HANDLE, 4); }
++        f->pos = target;
++        if (hi) *hi = (uint32_t)((uint64_t)target >> 32);
++        hle_set_last_error(0);
++        RET((uint32_t)target, 4);
++    }
+     off_t r = fd >= 0 ? lseek(fd, (off_t)dist, method == 1 ? SEEK_CUR : method == 2 ? SEEK_END : SEEK_SET) : -1;
+     if (r < 0) { hle_set_last_error(fd < 0 ? ERROR_INVALID_HANDLE : 131u /* NEGATIVE_SEEK */); RET(INVALID_HANDLE, 4); }
+     if (hi) *hi = (uint32_t)((uint64_t)r >> 32);
+@@ -190,14 +342,24 @@ static void k_SetFilePointer(void) {                     /* (h,dist,&distHigh,me
+     RET((uint32_t)r, 4);
+ }
+ static void k_SetEndOfFile(void) {
+-    int fd = fd_of(A32(0));
++    uint32_t h = A32(0);
++    hfile *f = (hfile *)hle_handle_obj(h, HLE_H_FILE);
++    if (f && f->cached) hfile_disable_cache(f);
++    int fd = f ? f->fd : fd_of(h);
+     off_t pos = fd >= 0 ? lseek(fd, 0, SEEK_CUR) : -1;
+     RET(pos >= 0 && ftruncate(fd, pos) == 0 ? 1u : 0u, 1);
+ }
+ static void k_FlushFileBuffers(void) { int fd = fd_of(A32(0)); RET(fd >= 0 ? 1u : 0u, 1); }
+ static void k_GetFileSize(void) {                        /* (h,&high) -> low */
+-    int fd = fd_of(A32(0));
++    uint32_t h = A32(0);
++    hfile *f = (hfile *)hle_handle_obj(h, HLE_H_FILE);
+     uint32_t *hi = (uint32_t *)APTR(1);
++    if (f && f->cached) {
++        if (hi) *hi = (uint32_t)((uint64_t)f->size >> 32);
++        hle_set_last_error(0);
++        RET((uint32_t)f->size, 2);
++    }
++    int fd = f ? f->fd : fd_of(h);
+     struct stat st;
+     if (fd < 0 || fstat(fd, &st) != 0) { hle_set_last_error(ERROR_INVALID_HANDLE); RET(INVALID_HANDLE, 2); }
+     if (hi) *hi = (uint32_t)((uint64_t)st.st_size >> 32);
+@@ -267,8 +429,12 @@ static void k_SystemTimeToFileTime(void) {               /* (&st, &ft) */
+     RET(1, 2);
+ }
+ static int32_t tz_bias_s(void) {                         /* local - UTC, seconds */
++#ifdef __vita__
++    return 0;
++#else
+     time_t now = time(NULL); struct tm t; localtime_r(&now, &t);
+     return (int32_t)t.tm_gmtoff;
++#endif
+ }
+ static void k_FileTimeToLocalFileTime(void) { put_ft(A32(1), get_ft(A32(0)) + (int64_t)tz_bias_s() * 10000000); RET(1, 2); }
+ static void k_LocalFileTimeToFileTime(void) { put_ft(A32(1), get_ft(A32(0)) - (int64_t)tz_bias_s() * 10000000); RET(1, 2); }
+@@ -302,13 +468,16 @@ static void k_GetFileTime(void) {                        /* (h, &create, &access
+     int fd = fd_of(A32(0));
+     struct stat st;
+     if (fd < 0 || fstat(fd, &st) != 0) { hle_set_last_error(ERROR_INVALID_HANDLE); RET(0, 4); }
+-    put_ft(A32(1), unix_to_ft(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
+-    put_ft(A32(2), unix_to_ft(st.st_atim.tv_sec, st.st_atim.tv_nsec));
+-    put_ft(A32(3), unix_to_ft(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
++    put_ft(A32(1), unix_to_ft(STAT_MTIME_SEC(st), STAT_MTIME_NSEC(st)));
++    put_ft(A32(2), unix_to_ft(STAT_ATIME_SEC(st), STAT_ATIME_NSEC(st)));
++    put_ft(A32(3), unix_to_ft(STAT_MTIME_SEC(st), STAT_MTIME_NSEC(st)));
+     RET(1, 4);
+ }
+ static void k_SetFileTime(void) {                        /* (h, &create, &access, &write) */
+     int fd = fd_of(A32(0));
++#ifdef __vita__
++    RET(fd >= 0 ? 1u : 0u, 4);
++#else
+     struct timespec ts[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
+     for (int i = 0; i < 2; i++) {
+         uint32_t at = A32(2 + i);
+@@ -317,6 +486,7 @@ static void k_SetFileTime(void) {                        /* (h, &create, &access
+         ts[i].tv_sec = (time_t)(ft / 10000000ull - EPOCH_DIFF), ts[i].tv_nsec = (long)(ft % 10000000ull) * 100;
+     }
+     RET(fd >= 0 && futimens(fd, ts) == 0 ? 1u : 0u, 4);
++#endif
+ }
+ 
+ static uint32_t attrs_of(const struct stat *st) {
+@@ -331,9 +501,9 @@ static void k_GetFileInformationByHandle(void) {         /* (h, &BY_HANDLE_FILE_
+     if (fd < 0 || fstat(fd, &st) != 0) { hle_set_last_error(ERROR_INVALID_HANDLE); RET(0, 2); }
+     memset(hle_ptr(o), 0, 52);
+     MEM32(o) = attrs_of(&st);
+-    put_ft(o + 4, unix_to_ft(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
+-    put_ft(o + 12, unix_to_ft(st.st_atim.tv_sec, st.st_atim.tv_nsec));
+-    put_ft(o + 20, unix_to_ft(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
++    put_ft(o + 4, unix_to_ft(STAT_MTIME_SEC(st), STAT_MTIME_NSEC(st)));
++    put_ft(o + 12, unix_to_ft(STAT_ATIME_SEC(st), STAT_ATIME_NSEC(st)));
++    put_ft(o + 20, unix_to_ft(STAT_MTIME_SEC(st), STAT_MTIME_NSEC(st)));
+     MEM32(o + 28) = (uint32_t)st.st_dev;
+     MEM32(o + 32) = (uint32_t)((uint64_t)st.st_size >> 32), MEM32(o + 36) = (uint32_t)st.st_size;
+     MEM32(o + 40) = (uint32_t)st.st_nlink;
+@@ -454,9 +624,9 @@ static void fill_find(uint32_t o, const char *dir, const char *name) {
+     memset(hle_ptr(o), 0, 320);
+     if (stat(full, &st) == 0) {
+         MEM32(o) = attrs_of(&st);
+-        put_ft(o + 4, unix_to_ft(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
+-        put_ft(o + 12, unix_to_ft(st.st_atim.tv_sec, st.st_atim.tv_nsec));
+-        put_ft(o + 20, unix_to_ft(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
++        put_ft(o + 4, unix_to_ft(STAT_MTIME_SEC(st), STAT_MTIME_NSEC(st)));
++        put_ft(o + 12, unix_to_ft(STAT_ATIME_SEC(st), STAT_ATIME_NSEC(st)));
++        put_ft(o + 20, unix_to_ft(STAT_MTIME_SEC(st), STAT_MTIME_NSEC(st)));
+         MEM32(o + 28) = (uint32_t)((uint64_t)st.st_size >> 32), MEM32(o + 32) = (uint32_t)st.st_size;
+     }
+     strncpy((char *)hle_ptr(o + 44), name, 259);
+@@ -687,7 +857,7 @@ static uint32_t lopen_common(const char *name, int fl, int create) {
+     if (create && fd >= 0) hle_path_changed();
+     if (hle_filetrace()) fprintf(stderr, "[file] _lopen \"%s\" -> %s %s\n", name, path, fd >= 0 ? "ok" : strerror(errno));
+     if (fd < 0) { hle_set_last_error(errno_to_win(errno)); return INVALID_HANDLE; }
+-    return new_file(fd);
++    return new_file(fd, 0);
+ }
+ static void k__lopen(void) {                             /* (path, mode) OF_READ 0 / OF_WRITE 1 / OF_READWRITE 2 */
+     uint32_t m = A32(1);
+@@ -800,21 +970,23 @@ static void k_MapViewOfFile(void) {                      /* (hMap, access, offHi
+     if (!m || off >= m->size) { hle_set_last_error(6); RET(0, 5); }
+     uint64_t len = A32(4) ? A32(4) : m->size - off;
+     int copy = A32(1) == 1;                                /* FILE_MAP_COPY */
+-    int prot = PROT_READ | (m->writable || copy ? PROT_WRITE : 0);
+-    /* the view lives in guest memory: reserve it there, then put the file over
+-     * it (a pagefile mapping is the reservation's own zeroed pages) */
++#if defined(__EMSCRIPTEN__) || defined(__vita__)
++    (void)copy;
+     uint32_t va = hle_vm_reserve(0, (uint32_t)len);
+     if (!va) { hle_set_last_error(8); RET(0, 5); }       /* ERROR_NOT_ENOUGH_MEMORY */
+-#ifdef __EMSCRIPTEN__
+     /* no mmap of a file at an address: the view is a copy (writes to it do
+      * not reach the file) */
+-    (void)prot;
+     for (size_t done = 0; m->fd >= 0 && done < len;) {
+         ssize_t r = pread(m->fd, (uint8_t *)hle_ptr(va) + done, len - done, (off_t)(off + done));
+         if (r <= 0) break;
+         done += (size_t)r;
+     }
+ #else
++    int prot = PROT_READ | (m->writable || copy ? PROT_WRITE : 0);
++    /* the view lives in guest memory: reserve it there, then put the file over
++     * it (a pagefile mapping is the reservation's own zeroed pages) */
++    uint32_t va = hle_vm_reserve(0, (uint32_t)len);
++    if (!va) { hle_set_last_error(8); RET(0, 5); }       /* ERROR_NOT_ENOUGH_MEMORY */
+     if (m->fd >= 0 && mmap(hle_ptr(va), len, prot, MAP_FIXED | (copy ? MAP_PRIVATE : MAP_SHARED), m->fd, (off_t)off) == MAP_FAILED) {
+         hle_vm_release(va, (uint32_t)len); hle_set_last_error(8); RET(0, 5);
+     }
+diff --git a/runtime/win32hle/screen.c b/runtime/win32hle/screen.c
+index 89b9cc1..28ae7f0 100644
+--- a/runtime/win32hle/screen.c
++++ b/runtime/win32hle/screen.c
+@@ -69,13 +69,19 @@ static int g_pre_w, g_pre_h;
+  * multiples only). The bars beside a letterboxed picture are a dark blur of
+  * it, or black. */
+ static const char *const k_modes[] = { "sharp", "smooth", "crt", "nearest", "integer" };
++#ifdef __vita__
++static int g_mode = 1, g_bars = 0;                       /* smooth hardware scale, black bars */
++#else
+ static int g_mode, g_bars = 1;
++#endif
+ void (*hle_screen_settings_hook)(const char *scale, int bars, int fullscreen);   /* to remember them */
+ int hle_screen_scale(const char *name) {
+     for (int i = 0; i < 5; i++) if (name && !strcmp(name, k_modes[i])) return g_mode = i, 1;
+     return 0;
+ }
+ void hle_screen_bars(int blur) { g_bars = blur != 0; }
++static int g_fit;                                        /* 0 aspect, 1 stretch, 2 zoom */
++void hle_screen_fit(int fit) { g_fit = fit; }
+ static void settings_changed(void) {
+     g_shown_seq = ~0u;
+     if (hle_screen_settings_hook) hle_screen_settings_hook(k_modes[g_mode], g_bars, g_fullscreen);
+@@ -383,6 +389,11 @@ static void present(int flip) {
+         if (k < 1) k = 1;
+         g_dst.w = w * k, g_dst.h = h * k;
+     }
++    if (g_fit == 1) g_dst.w = ww, g_dst.h = wh;          /* stretch over the whole window */
++    else if (g_fit == 2) {                               /* zoom: fill, cut off what is beyond */
++        if ((long long)ww * h > (long long)wh * w) g_dst.w = ww, g_dst.h = (int)((long long)ww * h / w);
++        else g_dst.h = wh, g_dst.w = (int)((long long)wh * w / h);
++    }
+     g_dst.x = (ww - g_dst.w) / 2, g_dst.y = (wh - g_dst.h) / 2;
+     SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+     SDL_RenderClear(g_ren);
+@@ -810,7 +821,7 @@ int hle_screen_relative(void) { return g_rel; }
+ static void warp(int x, int y);
+ static void warp_to_cursor(void) { int x, y; hle_input_position(&x, &y); warp(x, y); }
+ static void confine_update(void) {
+-#if !defined(__EMSCRIPTEN__) && SDL_VERSION_ATLEAST(2, 0, 18)
++#if !defined(__EMSCRIPTEN__) && !defined(__vita__) && SDL_VERSION_ATLEAST(2, 0, 18)
+     static int held;
+     static SDL_Rect at;
+     if (!g_win || !g_ren) return;
+@@ -972,9 +983,14 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
+     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");      /* SIGINT and SIGTERM end the process: SDL would make them a close the game can refuse */
+     SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "1"); /* macOS: full screen in its own Space, as apps do */
+     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "[screen] SDL: %s\n", SDL_GetError()); return -1; }
++#ifdef __vita__
++    (void)fullscreen;
++    g_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 960, 544, SDL_WINDOW_SHOWN);
++#else
+     g_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 960,
+                              SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)
+                              | (hle_screen_gl == 2 ? SDL_WINDOW_VULKAN : hle_screen_gl ? SDL_WINDOW_OPENGL : 0));
++#endif
+     if (!g_win) { fprintf(stderr, "[screen] window: %s\n", SDL_GetError()); return -1; }
+     if (hle_screen_gl) {                                 /* the host's GL layer draws; no SDL renderer */
+         SDL_ShowCursor(SDL_DISABLE);
+@@ -991,6 +1007,9 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
+      * thread) does not do. The software renderer draws into the window's
+      * framebuffer, which SDL hands to the canvas from the page's thread. */
+     g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
++#elif defined(__vita__)
++    g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
++    if (!g_ren) g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
+ #else
+     g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_PRESENTVSYNC);
+     if (!g_ren) g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
+diff --git a/runtime/win32hle/user32.c b/runtime/win32hle/user32.c
+index 3b68a40..bbdfa19 100644
+--- a/runtime/win32hle/user32.c
++++ b/runtime/win32hle/user32.c
+@@ -574,7 +574,11 @@ static int wait_message(msg_t *m, uint32_t hwnd, uint32_t lo, uint32_t hi) {
+         pump();
+         if (next_message(m, hwnd, lo, hi, 1)) return 1;
+         hle_block_begin();
++#ifdef __vita__
++        usleep(8000);
++#else
+         usleep(1000);
++#endif
+         hle_block_end();
+     }
+ }
+@@ -600,7 +604,11 @@ static void u_WaitMessage(void) {
+     while (!next_message(&m, 0, 0, 0, 0)) {
+         if (!g_pump) break;
+         pump();
++#ifdef __vita__
++        hle_block_begin(); usleep(8000); hle_block_end();
++#else
+         hle_block_begin(); usleep(1000); hle_block_end();
++#endif
+     }
+     RET(1, 0);
+ }
+@@ -625,7 +633,11 @@ static void u_MsgWaitForMultipleObjects(void) {
+         msg_t m;
+         if (next_message(&m, 0, 0, 0, 0)) RET(n, 5);
+         if (timeout != 0xFFFFFFFFu && hle_ticks_ms() - start >= timeout) RET(0x102u, 5);
++#ifdef __vita__
++        hle_block_begin(); usleep(4000); hle_block_end();
++#else
+         hle_block_begin(); usleep(1000); hle_block_end();
++#endif
+     }
+ }
+ static void u_PostQuitMessage(void) { g_quit = 1, g_quit_code = A32(0); RETV(1); }
+diff --git a/runtime/win32hle/win32hle.h b/runtime/win32hle/win32hle.h
+index 240ed24..ec8b94f 100644
+--- a/runtime/win32hle/win32hle.h
++++ b/runtime/win32hle/win32hle.h
+@@ -43,17 +43,25 @@ typedef uint32_t win_handle;   /* HANDLE/HWND/HDC/HMODULE/HBITMAP... */
+  * hle_va convert either way; guest NULL is host NULL. Anything the guest is
+  * handed an address of must live in that block: allocate it with hle_alloc,
+  * hle_vm_reserve or hle_scratch, never malloc or the host's stack. */
+-#if defined(RECOMP_FLAT_MEMORY) || UINTPTR_MAX == 0xFFFFFFFFu
++#if (defined(RECOMP_FLAT_MEMORY) || UINTPTR_MAX == 0xFFFFFFFFu) && !defined(__vita__)
+ #define HLE_FLAT 1                                /* any 32-bit host: g_mem_base is 0 */
+ static inline void    *hle_ptr(uint32_t va)   { return (void *)(uintptr_t)va; }
+ static inline uint32_t hle_va(const void *p)  { return (uint32_t)(uintptr_t)p; }
+ #else
+ uint32_t hle_va_bad(const void *p);            /* fatal: a host pointer handed to the guest */
++#ifdef __vita__
++int hle_vita_in_guest(const void *p);
++#endif
+ static inline void *hle_ptr(uint32_t va) { return va ? (void *)ADDR(va) : NULL; }
+ static inline uint32_t hle_va(const void *p) {
+     if (!p) return 0;
++#ifdef __vita__
++    if (!hle_vita_in_guest(p)) return hle_va_bad(p);
++    return (uint32_t)((uintptr_t)p - (uintptr_t)g_mem_base);
++#else
+     uintptr_t off = (uintptr_t)p - (uintptr_t)g_mem_base;
+     return (uint64_t)off >> 32 ? hle_va_bad(p) : (uint32_t)off;
++#endif
+ }
+ #endif
+ 
+@@ -299,6 +307,8 @@ extern const win32hle_shim win32hle_module[];         /* modules, resources, cur
+ extern const win32hle_shim win32hle_gdi32[];
+ extern const win32hle_shim win32hle_gdidc[];          /* DCs, fonts, text (SDL2_ttf) */
+ uint32_t hle_gdi_surface_dc(uint8_t *px, int w, int h, int pitch, int bpp);   /* a DC drawing into those pixels */
++void     hle_gdi_dc_set_555(uint32_t dc, int on);   /* its 16bpp pixels are 5-5-5, not 5-6-5 */
++int      hle_gdi_dc_get_dirty(uint32_t dc, int *x0, int *y0, int *x1, int *y1);
+ /* A GDI game's screen: the pixels its window DCs (GetDC, BeginPaint) draw
+  * into, at the display mode's size; screen.c shows them when there is no
+  * DirectDraw primary. seq changes when they may have. */
+@@ -372,6 +382,10 @@ extern int (*hle_screen_overlay_hook)(const uint8_t *px16, int pitch, int w, int
+                                       uint32_t *ov, int *dx, int *dy, int *dw, int *dh);
+ int  hle_screen_scale(const char *name);   /* sharp, smooth, crt, nearest, integer: 0 if unknown */
+ void hle_screen_bars(int blur);            /* the bars beside the picture: a blur of it, or black */
++/* How the picture meets a window of another shape: 0 keeps its aspect (bars),
++ * 1 stretches it over the whole window, 2 zooms it to fill the window (the
++ * edges beyond it are cut off). */
++void hle_screen_fit(int fit);
+ extern void (*hle_screen_settings_hook)(const char *scale, int bars, int fullscreen);   /* F11/F12 changed them */
+ void hle_screen_fullscreen(int on);        /* as F11 does, the settings hook told */
+ void hle_screen_confine(int on);           /* hold the mouse in the picture while focused (default on) */
+diff --git a/runtime/win32hle/wsock32.c b/runtime/win32hle/wsock32.c
+index 116ed67..a0ab13e 100644
+--- a/runtime/win32hle/wsock32.c
++++ b/runtime/win32hle/wsock32.c
+@@ -16,6 +16,11 @@
+  * window-message notification does.
+  */
+ #define _GNU_SOURCE
++#include "win32hle.h"
++#ifdef __vita__
++void hle_ws_poll(void) {}
++const win32hle_shim win32hle_wsock32[] = { { 0, 0 } };
++#else
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -431,3 +436,4 @@ const win32hle_shim win32hle_wsock32[] = {
+     SHIM2(116, "WSACleanup", w_WSACleanup),
+     { 0, 0 }
+ };
++#endif /* !__vita__ */
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 91b8842..f7f7bff 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -2655,6 +2655,22 @@ class Lifter:
+                                 and last.mnemonic not in ('jmp',))
+             prev_end = (last.address + last.size) if last else None
+             block_lines = self.lift_basic_block(block)
++            # A jump back to a block at or before this one is a loop: give
++            # other guest threads a turn now and then (RECOMP_BACKEDGE), as
++            # generate.py does. Without it a spin-wait on another thread's
++            # flag (RE3's task kill at 0x41362B) holds the machine lock forever.
++            if last and (last.mnemonic.startswith('j') or last.mnemonic.startswith('loop')):
++                op = last.op_str.strip()
++                try:
++                    tgt = int(op, 16) if op.startswith('0x') else None
++                except ValueError:
++                    tgt = None
++                if tgt is not None and tgt <= last.address and tgt in self._labels:
++                    tag = f"/* 0x{last.address:08X}:"
++                    for k in range(len(block_lines) - 1, -1, -1):
++                        if tag in block_lines[k]:
++                            block_lines.insert(k, '    RECOMP_BACKEDGE();')
++                            break
+             lines.extend(block_lines)
+             lines.append("")
+ 
+diff --git a/tools/lift/translator.py b/tools/lift/translator.py
+index 9387b16..d8abef9 100644
+--- a/tools/lift/translator.py
++++ b/tools/lift/translator.py
+@@ -44,7 +44,7 @@ def load_pe(filepath: str):
+     return info, pe_data, iat_map
+ 
+ 
+-def discover_functions(pe_data: bytes, info, iat_map: dict) -> dict:
++def discover_functions(pe_data: bytes, info, iat_map: dict, extra_seeds=()) -> dict:
+     """Discover all functions in the PE's code section.
+ 
+     The PE entry point and every export are seeded explicitly: they are
+@@ -54,10 +54,14 @@ def discover_functions(pe_data: bytes, info, iat_map: dict) -> dict:
+     instead, and `recomp_host_run` had no function at the entry VA. disasm32's
+     find_functions documents this (`seeds` -- "the PE entry point above all");
+     the default pipeline just never passed them.
++
++    extra_seeds (--seed) are more such VAs: functions reached only through a
++    pointer table in data (a game's per-type handler table) that the scan misses.
+     """
+     disasm = Disassembler(pe_data, info.image_base, info.sections)
+     seeds = [info.image_base + info.entry_point_rva]
+     seeds += [info.image_base + e.rva for e in getattr(info, 'exports', []) if e.rva]
++    seeds += list(extra_seeds)
+     functions = disasm.find_functions(info.code_start, info.code_end, iat_map, seeds=seeds)
+     return functions
+ 
+@@ -217,6 +221,8 @@ def main():
+                         help='Generate import stub file')
+     parser.add_argument('--pe-json', default=None,
+                         help='Export PE analysis to JSON')
++    parser.add_argument('--seed', action='append', default=[], type=lambda s: int(s, 16),
++                        metavar='VA', help='a function VA (hex) the scan misses; repeatable')
+ 
+     args = parser.parse_args()
+ 
+@@ -235,7 +241,7 @@ def main():
+ 
+     # Step 2: Discover functions
+     print(f"\n[*] Phase 2: Function discovery...")
+-    functions = discover_functions(pe_data, info, iat_map)
++    functions = discover_functions(pe_data, info, iat_map, args.seed)
+ 
+     if args.functions_json:
+         generate_function_list(functions, args.functions_json)

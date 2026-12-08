@@ -11,6 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#endif
 #include "win32hle.h"
 
 #define ACM_DRIVER_ID   0xACD00001u
@@ -167,13 +171,97 @@ static void a_acmStreamUnprepareHeader(void) {
 
 static const int adapt[16] = { 230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230 };
 
-static int16_t clamp16(int v) { return (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v); }
+static inline int16_t clamp16(int v) {
+#if defined(__ARM_ARCH) && __ARM_ARCH >= 7
+    int r;
+    __asm__("ssat %0, #16, %1" : "=r"(r) : "r"(v));
+    return (int16_t)r;
+#else
+    if (v < -32768) return -32768;
+    if (v >  32767) return  32767;
+    return (int16_t)v;
+#endif
+}
 
-/* One MS-ADPCM block to PCM; returns samples per channel written. */
+/* Fast specialized MS-ADPCM block decoder (zero % ch division, writes directly to out). */
 static int decode_block(const acm_stream *st, const uint8_t *in, int16_t *out) {
     int ch = st->channels, n = st->samples_per_block;
-    int c1[2], c2[2], delta[2], s1[2], s2[2];
     const uint8_t *p = in;
+    const uint8_t *end = in + st->block_align;
+
+    if (__builtin_expect(ch == 1, 1)) {
+        int k = *p++; if (k >= st->ncoef) k = 0;
+        int c1 = st->coef[k][0], c2 = st->coef[k][1];
+        int delta = (int16_t)rd16(p); p += 2;
+        int s1    = (int16_t)rd16(p); p += 2;
+        int s2    = (int16_t)rd16(p); p += 2;
+        out[0] = (int16_t)s2;
+        out[1] = (int16_t)s1;
+        int written = 2;
+        while (written + 2 <= n && p < end) {
+            int b = *p++;
+            int nib0 = b >> 4;
+            int sn0 = (nib0 ^ 8) - 8;
+            int v0 = clamp16(((s1 * c1 + s2 * c2) >> 8) + sn0 * delta);
+            s2 = s1; s1 = v0;
+            delta = (delta * adapt[nib0]) >> 8;
+            if (delta < 16) delta = 16;
+            out[written] = (int16_t)v0;
+
+            int nib1 = b & 15;
+            int sn1 = (nib1 ^ 8) - 8;
+            int v1 = clamp16(((s1 * c1 + s2 * c2) >> 8) + sn1 * delta);
+            s2 = s1; s1 = v1;
+            delta = (delta * adapt[nib1]) >> 8;
+            if (delta < 16) delta = 16;
+            out[written + 1] = (int16_t)v1;
+            written += 2;
+        }
+        if (written < n && p < end) {
+            int nib0 = (*p++) >> 4;
+            int sn0 = (nib0 ^ 8) - 8;
+            out[written++] = clamp16(((s1 * c1 + s2 * c2) >> 8) + sn0 * delta);
+        }
+        return written;
+    }
+
+    if (ch == 2) {
+        int k0 = *p++; if (k0 >= st->ncoef) k0 = 0;
+        int k1 = *p++; if (k1 >= st->ncoef) k1 = 0;
+        int c10 = st->coef[k0][0], c20 = st->coef[k0][1];
+        int c11 = st->coef[k1][0], c21 = st->coef[k1][1];
+        int d0  = (int16_t)rd16(p); p += 2;
+        int d1  = (int16_t)rd16(p); p += 2;
+        int s10 = (int16_t)rd16(p); p += 2;
+        int s11 = (int16_t)rd16(p); p += 2;
+        int s20 = (int16_t)rd16(p); p += 2;
+        int s21 = (int16_t)rd16(p); p += 2;
+        out[0] = (int16_t)s20; out[1] = (int16_t)s21;
+        out[2] = (int16_t)s10; out[3] = (int16_t)s11;
+        int written = 4, total = n * 2;
+        while (written + 2 <= total && p < end) {
+            int b = *p++;
+            int nib0 = b >> 4;
+            int sn0 = (nib0 ^ 8) - 8;
+            int v0 = clamp16(((s10 * c10 + s20 * c20) >> 8) + sn0 * d0);
+            s20 = s10; s10 = v0;
+            d0 = (d0 * adapt[nib0]) >> 8;
+            if (d0 < 16) d0 = 16;
+            out[written] = (int16_t)v0;
+
+            int nib1 = b & 15;
+            int sn1 = (nib1 ^ 8) - 8;
+            int v1 = clamp16(((s11 * c11 + s21 * c21) >> 8) + sn1 * d1);
+            s21 = s11; s11 = v1;
+            d1 = (d1 * adapt[nib1]) >> 8;
+            if (d1 < 16) d1 = 16;
+            out[written + 1] = (int16_t)v1;
+            written += 2;
+        }
+        return written >> 1;
+    }
+
+    int c1[2], c2[2], delta[2], s1[2], s2[2];
     for (int c = 0; c < ch; c++) { int k = *p++; if (k >= st->ncoef) k = 0; c1[c] = st->coef[k][0]; c2[c] = st->coef[k][1]; }
     for (int c = 0; c < ch; c++) { delta[c] = (int16_t)rd16(p); p += 2; }
     for (int c = 0; c < ch; c++) { s1[c] = (int16_t)rd16(p); p += 2; }
@@ -181,12 +269,11 @@ static int decode_block(const acm_stream *st, const uint8_t *in, int16_t *out) {
     for (int c = 0; c < ch; c++) out[c] = (int16_t)s2[c];
     for (int c = 0; c < ch; c++) out[ch + c] = (int16_t)s1[c];
     int written = 2 * ch, total = n * ch, c = 0;
-    const uint8_t *end = in + st->block_align;
     while (written < total && p < end) {
         int b = *p++;
         for (int half = 0; half < 2 && written < total; half++) {
             int nib = half == 0 ? b >> 4 : b & 15;
-            int snib = nib >= 8 ? nib - 16 : nib;
+            int snib = (nib ^ 8) - 8;
             int pred = ((s1[c] * c1[c]) + (s2[c] * c2[c])) >> 8;
             int16_t v = clamp16(pred + snib * delta[c]);
             s2[c] = s1[c];
@@ -194,10 +281,116 @@ static int decode_block(const acm_stream *st, const uint8_t *in, int16_t *out) {
             delta[c] = (delta[c] * adapt[nib]) >> 8;
             if (delta[c] < 16) delta[c] = 16;
             out[written++] = v;
-            c = (c + 1) % ch;
+            if (++c == ch) c = 0;
         }
     }
     return written / ch;
+}
+
+/* ---- Persistent Core-1 MS-ADPCM parallel worker + 12-slot LRU audio cache ---- */
+#define ACM_LRU_SLOTS 12
+#define ACM_LRU_MAX_ONE (2u * 1024u * 1024u)
+typedef struct {
+    uint64_t hash;
+    uint32_t srclen, used_in, used_out;
+    uint16_t channels, block_align, samples_per_block;
+    uint8_t  head[32], tail[32];
+    uint32_t last_used;
+    uint8_t *pcm;
+    size_t   cap;
+} acm_lru_t;
+
+static acm_lru_t g_acm_lru[ACM_LRU_SLOTS];
+static uint32_t g_acm_tick;
+
+static uint64_t acm_fast_hash(const uint8_t *buf, uint32_t len, uint16_t ch, uint16_t ba, uint16_t spb) {
+    uint64_t h = 14695981039346656037ull;
+    h = (h ^ (uint64_t)len) * 1099511628211ull;
+    h = (h ^ (((uint64_t)ch << 32) | ((uint64_t)ba << 16) | spb)) * 1099511628211ull;
+    uint32_t n0 = len < 256u ? len : 256u;
+    for (uint32_t i = 0; i < n0; i++) h = (h ^ buf[i]) * 1099511628211ull;
+    if (len > 512u) {
+        uint32_t mid = (len >> 1) - 128u;
+        for (uint32_t i = 0; i < 256u; i++) h = (h ^ buf[mid + i]) * 1099511628211ull;
+    }
+    if (len > 256u) {
+        uint32_t tail = len - 256u;
+        for (uint32_t i = 0; i < 256u; i++) h = (h ^ buf[tail + i]) * 1099511628211ull;
+    }
+    return h;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv_go, cv_done;
+    int started, busy;
+    const acm_stream *st;
+    const uint8_t *in;
+    uint8_t *out;
+    uint32_t nblocks, block_out;
+    int aligned;
+} acm_worker_t;
+
+static acm_worker_t g_acm_w = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
+    0, 0, NULL, NULL, NULL, 0, 0, 0
+};
+
+static void acm_decode_range(const acm_stream *st, const uint8_t *in, uint8_t *out,
+                             uint32_t nblocks, uint32_t block_out, int aligned) {
+    uint32_t ba = st->block_align;
+    if (aligned) {
+        for (uint32_t b = 0; b < nblocks; b++) {
+            decode_block(st, in + (size_t)b * ba, (int16_t *)(void *)(out + (size_t)b * block_out));
+        }
+    } else {
+        int16_t *tmp = (int16_t *)malloc(block_out);
+        if (!tmp) return;
+        for (uint32_t b = 0; b < nblocks; b++) {
+            decode_block(st, in + (size_t)b * ba, tmp);
+            memcpy(out + (size_t)b * block_out, tmp, block_out);
+        }
+        free(tmp);
+    }
+}
+
+static void *acm_worker_main(void *arg) {
+    (void)arg;
+#ifdef __vita__
+    /* Pin strictly to Core 1 (never Core 2 which vitaGL uses for GPU commands!) */
+    sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_1);
+#endif
+    pthread_mutex_lock(&g_acm_w.mu);
+    for (;;) {
+        while (!g_acm_w.busy) pthread_cond_wait(&g_acm_w.cv_go, &g_acm_w.mu);
+        const acm_stream *st = g_acm_w.st;
+        const uint8_t *in    = g_acm_w.in;
+        uint8_t *out         = g_acm_w.out;
+        uint32_t nblocks     = g_acm_w.nblocks;
+        uint32_t block_out   = g_acm_w.block_out;
+        int aligned          = g_acm_w.aligned;
+        pthread_mutex_unlock(&g_acm_w.mu);
+
+        acm_decode_range(st, in, out, nblocks, block_out, aligned);
+
+        pthread_mutex_lock(&g_acm_w.mu);
+        g_acm_w.busy = 0;
+        pthread_cond_signal(&g_acm_w.cv_done);
+    }
+    return NULL;
+}
+
+static void acm_worker_ensure(void) {
+    if (g_acm_w.started) return;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64u * 1024u);
+    if (pthread_create(&th, &attr, acm_worker_main, NULL) == 0) {
+        pthread_detach(th);
+        g_acm_w.started = 1;
+    }
+    pthread_attr_destroy(&attr);
 }
 
 /* acmStreamConvert(has, pash, fdwConvert) */
@@ -208,15 +401,88 @@ static void a_acmStreamConvert(void) {
     uint32_t src = MEM32(h + H_SRC), srclen = MEM32(h + H_SRCLEN);
     uint32_t dst = MEM32(h + H_DST), dstlen = MEM32(h + H_DSTLEN);
     uint32_t frame = 2u * st->channels, block_out = st->samples_per_block * frame;
-    uint32_t used_in = 0, used_out = 0;
-    int16_t *tmp = malloc(block_out);
-    while (tmp && used_in + st->block_align <= srclen && used_out + block_out <= dstlen) {
-        int n = decode_block(st, (const uint8_t *)hle_ptr(src + used_in), tmp);
-        memcpy(hle_ptr(dst + used_out), tmp, (size_t)n * frame);
-        used_in += st->block_align;
-        used_out += (uint32_t)n * frame;
+    const uint8_t *in_base = (const uint8_t *)hle_ptr(src);
+    uint8_t *out_base = (uint8_t *)hle_ptr(dst);
+
+    uint32_t nblocks_in  = st->block_align ? (srclen / st->block_align) : 0u;
+    uint32_t nblocks_out = block_out ? (dstlen / block_out) : 0u;
+    uint32_t nblocks     = (nblocks_in < nblocks_out) ? nblocks_in : nblocks_out;
+    uint32_t used_in     = nblocks * st->block_align;
+    uint32_t used_out    = nblocks * block_out;
+
+    /* 1. Check 12-slot LRU cache for revisited room BGM/SFX (instant memcpy!) */
+    int cacheable = (used_in >= 64u && used_out > 0u && used_out <= ACM_LRU_MAX_ONE);
+    uint64_t hash = 0;
+    acm_lru_t *victim = &g_acm_lru[0];
+    if (cacheable) {
+        hash = acm_fast_hash(in_base, used_in, st->channels, st->block_align, st->samples_per_block);
+        for (int i = 0; i < ACM_LRU_SLOTS; i++) {
+            acm_lru_t *e = &g_acm_lru[i];
+            if (e->pcm && e->hash == hash && e->srclen == used_in && e->used_out == used_out &&
+                e->channels == st->channels && e->block_align == st->block_align &&
+                e->samples_per_block == st->samples_per_block &&
+                memcmp(e->head, in_base, 32) == 0 && memcmp(e->tail, in_base + used_in - 32u, 32) == 0) {
+                e->last_used = ++g_acm_tick;
+                memcpy(out_base, e->pcm, used_out);
+                MEM32(h + H_SRCUSED) = e->used_in;
+                MEM32(h + H_DSTUSED) = e->used_out;
+                MEM32(h + H_STATUS) |= 0x10000u;
+                RET(0, 3);
+            }
+            if (!e->pcm || (victim->pcm && e->last_used < victim->last_used)) victim = e;
+        }
     }
-    free(tmp);
+
+    /* 2. Cache miss: decode in parallel across Core 0 + Core 1 for large room audio */
+    int aligned = (((uintptr_t)out_base & 1u) == 0);
+    if (nblocks >= 16u) {
+        acm_worker_ensure();
+        if (g_acm_w.started) {
+            uint32_t mid = nblocks >> 1;
+            pthread_mutex_lock(&g_acm_w.mu);
+            g_acm_w.st        = st;
+            g_acm_w.in        = in_base + (size_t)mid * st->block_align;
+            g_acm_w.out       = out_base + (size_t)mid * block_out;
+            g_acm_w.nblocks   = nblocks - mid;
+            g_acm_w.block_out = block_out;
+            g_acm_w.aligned   = aligned;
+            g_acm_w.busy      = 1;
+            pthread_cond_signal(&g_acm_w.cv_go);
+            pthread_mutex_unlock(&g_acm_w.mu);
+
+            acm_decode_range(st, in_base, out_base, mid, block_out, aligned);
+
+            pthread_mutex_lock(&g_acm_w.mu);
+            while (g_acm_w.busy) pthread_cond_wait(&g_acm_w.cv_done, &g_acm_w.mu);
+            pthread_mutex_unlock(&g_acm_w.mu);
+        } else {
+            acm_decode_range(st, in_base, out_base, nblocks, block_out, aligned);
+        }
+    } else if (nblocks > 0u) {
+        acm_decode_range(st, in_base, out_base, nblocks, block_out, aligned);
+    }
+
+    /* 3. Store in LRU cache for instant revisits */
+    if (cacheable) {
+        if (used_out > victim->cap) {
+            uint8_t *nb = (uint8_t *)realloc(victim->pcm, used_out);
+            if (nb) { victim->pcm = nb; victim->cap = used_out; }
+        }
+        if (victim->pcm && victim->cap >= used_out) {
+            memcpy(victim->pcm, out_base, used_out);
+            victim->hash = hash;
+            victim->srclen = used_in;
+            victim->used_in = used_in;
+            victim->used_out = used_out;
+            victim->channels = st->channels;
+            victim->block_align = st->block_align;
+            victim->samples_per_block = st->samples_per_block;
+            memcpy(victim->head, in_base, 32);
+            memcpy(victim->tail, in_base + used_in - 32u, 32);
+            victim->last_used = ++g_acm_tick;
+        }
+    }
+
     MEM32(h + H_SRCUSED) = used_in;
     MEM32(h + H_DSTUSED) = used_out;
     MEM32(h + H_STATUS) |= 0x10000u;                /* ACMSTREAMHEADER_STATUSF_DONE */
@@ -260,6 +526,12 @@ const win32hle_shim re3_shims[] = {
 #include <pthread.h>
 #include <unistd.h>
 #include <sched.h>
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#define RE3_GETTID() ((int)sceKernelGetThreadId())
+#else
+#define RE3_GETTID() ((int)gettid())
+#endif
 static void d_Sleep(void) {
     static int n;
     uint32_t ms = A32(0);
@@ -273,7 +545,7 @@ static void d_Sleep(void) {
                 found++;
             }
         }
-        fprintf(stderr, "[sleep] #%d tid %d ms %u in %06X <-%s\n", k, (int)gettid(), ms, g_cur_func, chain);
+        fprintf(stderr, "[sleep] #%d tid %d ms %u in %06X <-%s\n", k, RE3_GETTID(), ms, g_cur_func, chain);
     }
     hle_block_begin();
     if (ms) usleep(ms * 1000u); else sched_yield();
