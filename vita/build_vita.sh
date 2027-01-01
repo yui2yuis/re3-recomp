@@ -17,6 +17,11 @@ JOBS="${JOBS:-$(nproc)}"
 OPT_GEN="${OPT_GEN:--O2}"
 OPT_RT="${OPT_RT:--O3 -ffast-math}"
 ENABLE_LOG="${RE3_VITA_ENABLE_LOG:-0}"
+ENABLE_DIAG_LOG="${RE3_VITA_ENABLE_DIAG_LOG:-$ENABLE_LOG}"
+ENABLE_SNAP="${RE3_VITA_ENABLE_SNAP:-0}"
+ENABLE_PERF="${RE3_VITA_ENABLE_PERF:-$ENABLE_LOG}"
+ENABLE_HOT="${RE3_VITA_ENABLE_HOT:-$ENABLE_LOG}"
+APP_VER="${APP_VER:-01.00}"
 
 HLE="$PCRECOMP/runtime/win32hle"
 R32="$PCRECOMP/runtime/recomp32"
@@ -38,17 +43,23 @@ COMMON="-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fno-strict-aliasing
   -I$R32 -I$HLE -I$GEN -I$PLMPEG \
   -DHLE_NO_METAL \
   -DRE3_VITA_ENABLE_LOG=$ENABLE_LOG \
+  -DRE3_VITA_ENABLE_DIAG_LOG=$ENABLE_DIAG_LOG \
+  -DRE3_VITA_ENABLE_SNAP=$ENABLE_SNAP \
+  -DRE3_VITA_ENABLE_PERF=$ENABLE_PERF \
+  -DRE3_VITA_ENABLE_HOT=$ENABLE_HOT \
+  -DRECOMP_CALL_RING \
   -DRECOMP_X87_RING -DRECOMP_LOCAL_REGS -DRECOMP_X87_LOCAL -DRECOMP_LOCAL_MEMBASE \
   -DRECOMP_RESOLVE_CACHE=4096 -DRECOMP_NO_ICALL_TRACE -DRECOMP_ICALL_SITE_CACHE"
 
-# Invalidate cached runtime objects when RE3_VITA_ENABLE_LOG changes
+# Invalidate cached runtime objects when logging/profiler flags change
 FLAGS_STAMP="$B/.log_flag"
-if [ ! -f "$FLAGS_STAMP" ] || [ "$(cat "$FLAGS_STAMP")" != "$ENABLE_LOG" ]; then
+FLAGS_KEY="log=${ENABLE_LOG}:diag=${ENABLE_DIAG_LOG}:snap=${ENABLE_SNAP}:perf=${ENABLE_PERF}:hot=${ENABLE_HOT}"
+if [ ! -f "$FLAGS_STAMP" ] || [ "$(cat "$FLAGS_STAMP")" != "$FLAGS_KEY" ]; then
   rm -f "$OBJ"/rt_*.o
-  printf '%s' "$ENABLE_LOG" > "$FLAGS_STAMP"
+  printf '%s' "$FLAGS_KEY" > "$FLAGS_STAMP"
 fi
 
-NEWEST_H="$(ls -t "$HLE"/*.h "$R32"/*.h 2>/dev/null | head -1 || true)"
+NEWEST_H="$(ls -t "$HLE"/*.h "$R32"/*.h "$HERE/vita"/*.h 2>/dev/null | head -1 || true)"
 
 compile() {
   local src="$1"
@@ -82,6 +93,7 @@ RT_SRCS+=(
   "$HERE/vita/vita_present.c"
   "$HERE/vita/re3_vita_main.c"
   "$HERE/vita/re3_vita_pad.c"
+  "$HERE/vita/re3_cheats.c"
 )
 
 RT_OBJS=()
@@ -98,13 +110,174 @@ for f in "${RT_SRCS[@]}"; do
 done
 for p in "${PIDS[@]}"; do wait "$p"; done
 
-echo "[2/4] Compiling lifted Bio3_PC.exe C files ($OPT_GEN)..."
+WRAP_SUBS=(
+  sub_004F0520
+  sub_004F0550
+  sub_004EFBDC
+  sub_004EFFC5
+  sub_00419050
+  sub_00419E90
+  sub_0041AB50
+  sub_0041B140
+  sub_0041BB50
+  sub_00418A30
+  sub_0041C5C0
+  sub_00507970
+  sub_00507990
+  sub_00507A20
+  sub_00507BD0
+  sub_00507DF0
+  sub_00507E00
+  sub_00415C40
+  sub_00415A20
+  sub_0041BBA0
+  sub_00419470
+  sub_00412010
+  sub_00412940
+  sub_00412D50
+  sub_00412DC0
+  sub_00422A10
+  sub_004232A0
+  sub_00423420
+  sub_00431800
+  sub_00431F60
+  sub_004320F0
+  sub_00434940
+  sub_004203D0
+  sub_0040A5D0
+  sub_0040B1A0
+  sub_0040B3E0
+  sub_0040B6F0
+  sub_0040B710
+  sub_0040BEB0
+  sub_0040C040
+  sub_0040C410
+  sub_0040C760
+  sub_0040CB70
+  sub_0040D080
+  sub_0040D1D0
+  sub_0040E0E0
+  sub_0040E4B0
+  sub_0040E7C0
+  sub_0041F6A0
+  sub_00422310
+  sub_004227C0
+  sub_004FA700
+  sub_004FAD80
+  sub_004FF420
+  sub_004FF930
+  sub_00500A00
+  sub_00500C90
+  sub_00502800
+  sub_00502900
+  sub_00502C00
+  sub_005064D0
+  sub_005071B0
+  sub_00502FE0
+  sub_004DAE30
+  sub_004DB0D0
+  sub_004DBAE0
+  sub_0044F1D0
+  sub_0044DAB0
+  sub_0042F220
+  sub_00442D00
+  sub_00445700
+  sub_00469970
+  sub_004696D0
+  sub_00469A90
+  sub_00469B20
+  sub_00468770
+  sub_0040A490
+  sub_00411560
+  sub_004110F0
+  sub_00453050
+  sub_0040DB10
+  sub_0040F160
+  sub_00418780
+  sub_00424FC0
+  sub_004337A0
+  sub_00433C10
+  sub_00434070
+  sub_00434360
+  sub_00434730
+  sub_00434AA0
+  sub_00434C20
+  sub_004351A0
+  sub_00507440
+  sub_00507520
+  sub_00507750
+  sub_00507800
+  sub_00507BF0
+  sub_00507C50
+  sub_00507C70
+  sub_00507E30
+  sub_00507E40
+  sub_00507E50
+  sub_00507E60
+  sub_00507EA0
+)
+
+GEN_WRAP="$B/gen_wrapped"
+WRAP_LIST="$B/.wrap_list"
+mkdir -p "$GEN_WRAP"
+NEW_WRAP_CONTENT="$(printf '%s\n' "${WRAP_SUBS[@]}" | sort)"
+if [ ! -f "$WRAP_LIST" ] || [ "$(cat "$WRAP_LIST")" != "$NEW_WRAP_CONTENT" ]; then
+  printf '%s\n' "$NEW_WRAP_CONTENT" > "$WRAP_LIST"
+fi
+
+echo "[2/4] Preparing wrapped lifted copies (gen/c untouched) and compiling ($OPT_GEN)..."
+python3 - "$GEN" "$GEN_WRAP" "$WRAP_LIST" << 'PY'
+import os, re, sys
+gen_dir, out_dir, wrap_list_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(wrap_list_path) as f:
+    wraps = set(line.strip() for line in f if line.strip())
+wrap_mtime = os.path.getmtime(wrap_list_path)
+pat_macro = re.compile(r"\b(RECOMP_CALL|RECOMP_CALL_K|RECOMP_CALL_SS|RECOMP_TAIL)\(\s*(sub_[0-9A-Fa-f]{8})\b")
+pat_bare  = re.compile(r"(?<![A-Za-z0-9_])(sub_[0-9A-Fa-f]{8})\(\);")
+
+for name in sorted(os.listdir(gen_dir)):
+    if not (name.startswith("recomp_0") and name.endswith(".c")):
+        continue
+    src = os.path.join(gen_dir, name)
+    dst = os.path.join(out_dir, name)
+    if os.path.exists(dst) and os.path.getmtime(dst) >= max(os.path.getmtime(src), wrap_mtime):
+        continue
+    with open(src, "r") as f:
+        text = f.read()
+    used = set()
+    def repl_macro(m):
+        sym = m.group(2)
+        if sym in wraps:
+            used.add(sym)
+            return f"{m.group(1)}(__wrap_{sym}"
+        return m.group(0)
+    def repl_bare(m):
+        sym = m.group(1)
+        if sym in wraps:
+            used.add(sym)
+            return f"__wrap_{sym}();"
+        return m.group(0)
+    text = pat_macro.sub(repl_macro, text)
+    text = pat_bare.sub(repl_bare, text)
+    if used:
+        decls = "".join(f"extern void __wrap_{s}(void);\n" for s in sorted(used))
+        text = decls + text
+    with open(dst, "w") as f:
+        f.write(text)
+    print(f"  WRAP {name} ({len(used)} wrapped targets)")
+PY
+
 GEN_OBJS=()
 PIDS=()
 for f in "$GEN"/*.c; do
+  bn="$(basename "$f")"
+  src="$f"
+  if [[ "$bn" == recomp_0*.c ]]; then
+    src="$GEN_WRAP/$bn"
+  fi
   o="$OBJ/gen_$(basename "$f" .c).o"
   GEN_OBJS+=("$o")
-  compile "$f" "$o" "$OPT_GEN -include recomp_funcs.h" gen &
+  compile "$src" "$o" "$OPT_GEN -include recomp_funcs.h" gen &
   PIDS+=("$!")
   if [ "${#PIDS[@]}" -ge "$JOBS" ]; then
     wait "${PIDS[0]}"
@@ -133,66 +306,7 @@ link_elf() {
     -Wl,--wrap=__aeabi_idiv \
     -Wl,--wrap=__aeabi_uidivmod \
     -Wl,--wrap=__aeabi_idivmod \
-    -Wl,--wrap=sub_004F0520 \
-    -Wl,--wrap=sub_004F0550 \
-    -Wl,--wrap=sub_004EFBDC \
-    -Wl,--wrap=sub_004EFFC5 \
-    -Wl,--wrap=sub_00419050 \
-    -Wl,--wrap=sub_00419E90 \
-    -Wl,--wrap=sub_0041AB50 \
-    -Wl,--wrap=sub_0041B140 \
-    -Wl,--wrap=sub_0041BB50 \
-    -Wl,--wrap=sub_00418A30 \
-    -Wl,--wrap=sub_0041C5C0 \
-    -Wl,--wrap=sub_00507970 \
-    -Wl,--wrap=sub_00507990 \
-    -Wl,--wrap=sub_00507A20 \
-    -Wl,--wrap=sub_00507BD0 \
-    -Wl,--wrap=sub_00507DF0 \
-    -Wl,--wrap=sub_00507E00 \
-    -Wl,--wrap=sub_00415C40 \
-    -Wl,--wrap=sub_00415A20 \
-    -Wl,--wrap=sub_0041BBA0 \
-    -Wl,--wrap=sub_00419470 \
-    -Wl,--wrap=sub_00412010 \
-    -Wl,--wrap=sub_00412940 \
-    -Wl,--wrap=sub_00412D50 \
-    -Wl,--wrap=sub_00412DC0 \
-    -Wl,--wrap=sub_00422A10 \
-    -Wl,--wrap=sub_004232A0 \
-    -Wl,--wrap=sub_00423420 \
-    -Wl,--wrap=sub_00431800 \
-    -Wl,--wrap=sub_00431F60 \
-    -Wl,--wrap=sub_004320F0 \
-    -Wl,--wrap=sub_00434940 \
-    -Wl,--wrap=sub_004203D0 \
-    -Wl,--wrap=sub_0040A5D0 \
-    -Wl,--wrap=sub_0040B1A0 \
-    -Wl,--wrap=sub_0040B3E0 \
-    -Wl,--wrap=sub_0040B6F0 \
-    -Wl,--wrap=sub_0040B710 \
-    -Wl,--wrap=sub_0040C040 \
-    -Wl,--wrap=sub_0040C410 \
-    -Wl,--wrap=sub_0040C760 \
-    -Wl,--wrap=sub_0040CB70 \
-    -Wl,--wrap=sub_0040D1D0 \
-    -Wl,--wrap=sub_0040E0E0 \
-    -Wl,--wrap=sub_0040E4B0 \
-    -Wl,--wrap=sub_0040E7C0 \
-    -Wl,--wrap=sub_0041F6A0 \
-    -Wl,--wrap=sub_00422310 \
-    -Wl,--wrap=sub_004227C0 \
-    -Wl,--wrap=sub_004FA700 \
-    -Wl,--wrap=sub_004FAD80 \
-    -Wl,--wrap=sub_004FF420 \
-    -Wl,--wrap=sub_004FF930 \
-    -Wl,--wrap=sub_00500A00 \
-    -Wl,--wrap=sub_00500C90 \
-    -Wl,--wrap=sub_00502800 \
-    -Wl,--wrap=sub_00502900 \
-    -Wl,--wrap=sub_00502C00 \
-    -Wl,--wrap=sub_005064D0 \
-    -Wl,--wrap=sub_00502FE0 \
+    "${WRAP_SUBS[@]/#/-Wl,--wrap=}" \
     -lvitaGL -lvitashark -lSceShaccCgExt -ltaihen_stub -lSceShaccCg_stub \
     -lSceKernelDmacMgr_stub -lSceRtc_stub -lturbojpeg -lmathneon \
     $SDL2_LIBS -lpthread -lm
@@ -202,8 +316,11 @@ link_elf
 # Ensure at least 32 KB gap between LOAD seg0 and LOAD seg1 so vita-elf-create
 # always has room to append SCE metadata at the end of segment 0.
 GAP_INFO="$(arm-vita-eabi-readelf -l "$B/re3.elf" | awk '/LOAD/{print $3, $6}')"
-SEG0_END="$(echo "$GAP_INFO" | awk 'NR==1{printf "%d", strtonum($1)+strtonum($2)}')"
-SEG1_START="$(echo "$GAP_INFO" | awk 'NR==2{printf "%d", strtonum($1)}')"
+SEG0_VADDR="$(echo "$GAP_INFO" | awk 'NR==1{print $1}')"
+SEG0_MEMSZ="$(echo "$GAP_INFO" | awk 'NR==1{print $2}')"
+SEG1_VADDR="$(echo "$GAP_INFO" | awk 'NR==2{print $1}')"
+SEG0_END=$((SEG0_VADDR + SEG0_MEMSZ))
+SEG1_START=$((SEG1_VADDR))
 if [ $((SEG1_START - SEG0_END)) -lt 32768 ]; then
   NEW_DATA="$(printf '0x%x' $(( ((SEG0_END + 65536 + 65535) / 65536) * 65536 )))"
   echo "  Adjusting .data segment start to $NEW_DATA for vita-elf-create..."
@@ -225,7 +342,7 @@ if [ -f "$HERE/vita/make_livearea.py" ]; then
   "$PY" "$HERE/vita/make_livearea.py" "$GAME_DIR" "$SYS"
 fi
 
-vita-mksfoex -s TITLE_ID=RE3V00001 -d ATTRIBUTE2=12 "Resident Evil 3" "$B/param.sfo"
+vita-mksfoex -s TITLE_ID=RE3V00001 -s APP_VER="$APP_VER" -d ATTRIBUTE2=12 "Resident Evil 3" "$B/param.sfo"
 
 vita-pack-vpk -s "$B/param.sfo" -b "$B/eboot.bin" \
   -a "$SYS/icon0.png=sce_sys/icon0.png" \

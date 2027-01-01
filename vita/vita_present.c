@@ -1,7 +1,7 @@
 /* vita_present.c - Incremental 2D + 3D vitaGL GPU pipeline for Resident Evil 3 on PS Vita.
  *
  * Architecture:
- * 1. Safe vitaGL initialization via vglInitExtended(0, 960, 544, 16MB, NONE) with
+ * 1. Safe vitaGL initialization via vglInitExtended(2MB, 960, 544, 16MB, NONE) with
  *    immediate fflush() + sceIoSync() logs before/after init and first swap.
  * 2. Keeps win32hle's proven Direct3D6 device enumeration untouched so Bio3_PC.exe
  *    always detects the HAL cleanly without hanging.
@@ -9,13 +9,29 @@
  *    display surface (zero 640x480 CPU memcpy), uploads RGB565 via glTexSubImage2D
  *    ONLY when surface content (gen/ptr/size) changes, and draws a single 4:3
  *    pillarboxed quad (glViewport(117, 0, 726, 544)).
- * 4. Offloads screen-space projected triangles (D3DFVF_XYZRHW) from d3d.c directly
- *    to vitaGL via batched glDrawArrays(GL_TRIANGLES, ...) with hardware GL_DEPTH_TEST,
- *    perspective-correct 4D clip positions, texture caching in VRAM, and 30 FPS VBlank
- *    pacing via eglSwapInterval(EGL_NO_DISPLAY, 2).
+ * 4. Offloads screen-space projected triangles (D3DFVF_XYZRHW) from d3d.c into
+ *    a 1280x960 (or 1024x768 fallback) offscreen FBO (keeping internal game
+ *    logic at 640x480) and downscales cleanly to 726x544 / 16:9 / zoom via
+ *    GL_LINEAR + 4-tap supersample shader, with 30 FPS VBlank pacing.
  */
 #ifndef RE3_VITA_ENABLE_LOG
 #define RE3_VITA_ENABLE_LOG 0
+#endif
+#ifndef RE3_VITA_ENABLE_DIAG_LOG
+#define RE3_VITA_ENABLE_DIAG_LOG RE3_VITA_ENABLE_LOG
+#endif
+#ifndef RE3_VITA_ENABLE_SNAP
+#define RE3_VITA_ENABLE_SNAP 0
+#endif
+#ifndef RE3_VITA_ENABLE_PERF
+#define RE3_VITA_ENABLE_PERF RE3_VITA_ENABLE_LOG
+#endif
+#ifndef RE3_VITA_ENABLE_HOT
+#define RE3_VITA_ENABLE_HOT RE3_VITA_ENABLE_LOG
+#endif
+
+#ifndef RE3_USE_OFFSCREEN_FBO
+#define RE3_USE_OFFSCREEN_FBO 0
 #endif
 
 #include <arm_neon.h>
@@ -35,9 +51,18 @@
 #include "ddraw_int.h"
 #include "d3d_raster.h"
 #include "d3d_gpu.h"
+#include "re3_cheats.h"
 
 #define VITA_W 960
 #define VITA_H 544
+#if RE3_USE_OFFSCREEN_FBO
+#define FBO_HI_W 1280
+#define FBO_HI_H 960
+#define FBO_LO_W 1024
+#define FBO_LO_H 768
+#define FBO_HI_MIN_VRAM (12u * 1024u * 1024u)
+#define FBO_LO_MIN_VRAM (7u * 1024u * 1024u)
+#endif
 
 #define DDSCAPS_BACKBUFFER     0x00000004u
 #define DDSCAPS_PRIMARYSURFACE 0x00000200u
@@ -58,15 +83,22 @@ typedef struct {
     GLenum fmt[2];        /* GL_RGB or GL_RGBA */
     GLenum type[2];       /* GL_UNSIGNED_SHORT_5_6_5 / 5_5_5_1 / 4_4_4_4 / GL_UNSIGNED_BYTE */
     int wrap_u[2], wrap_v[2];
+    int filter[2];        /* -1 = unset, 0 = GL_NEAREST, 1 = GL_LINEAR */
     uint16_t *stage16[2]; /* persistent converted 16-bit staging buffer for sub-rect dirty updates */
     int dirty_full[2], dirty_valid[2];
     int dx0[2], dy0[2], dx1[2], dy1[2];
     uint16_t dirty_tiles[2]; /* 4x4 bitmask of dirty 256x256 tiles for 1024x1024 atlases */
     GLuint tile_tex[2][16];  /* 16 independent 256x256 GL textures for 1024x1024 atlases (128KB/tile) */
     uint8_t tile_valid[2][16];
+    int8_t tile_filter[2][16]; /* -1 = unset, 0 = GL_NEAREST, 1 = GL_LINEAR */
     const uint8_t *tile_px[2];
     int tile_w[2], tile_h[2];
+    uint32_t stable_gen[2];
+    uint32_t stable_frame[2];
+    uint8_t  stable_count[2];
 } vita_tex_t;
+
+static uint32_t g_present_frame_seq;
 
 /* Redundant GL state cache (modeled on Sega_Rally_2_PC_Recomp platform/gl/gfx_gl.c) */
 typedef struct {
@@ -97,11 +129,12 @@ typedef struct {
     int wrap_u, wrap_v;
     int tex_env;          /* 0 = no tex, 1 = modulate, 2 = replace, 3 = add */
     int tile;             /* -1 = full texture, 0..15 = 256x256 tile of 1024x1024 atlas */
+    int linear;           /* 0 = GL_NEAREST (2D/UI), 1 = GL_LINEAR (3D geometry) */
 } batch_key_t;
 
 static int g_inited;
 static pthread_mutex_t g_gl_mu = PTHREAD_MUTEX_INITIALIZER;
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
 static int g_logged_blit, g_logged_clear, g_logged_tri, g_logged_flip;
 #endif
 
@@ -109,6 +142,20 @@ static int g_logged_blit, g_logged_clear, g_logged_tri, g_logged_flip;
 static int g_aspect = 0;
 static int g_vp_x = 117, g_vp_y = 0, g_vp_w = 726, g_vp_h = 544;
 static int g_sc_x = 117, g_sc_y = 0, g_sc_w = 726, g_sc_h = 544;
+
+#if RE3_USE_OFFSCREEN_FBO
+/* Offscreen supersampled 3D FBO (1280x960 preferred, 1024x768 fallback) + downsample shader */
+static GLuint g_fbo, g_fbo_tex, g_fbo_depth;
+static int g_fbo_w, g_fbo_h, g_fbo_ready;
+static GLuint g_ds_prog;
+static GLint g_ds_u_tex = -1, g_ds_u_texel = -1;
+#else
+#define g_fbo 0
+#define g_fbo_w 0
+#define g_fbo_h 0
+#define g_fbo_ready 0
+#define g_ds_prog 0
+#endif
 
 /* Triple-buffered 2D background textures (prevents GPU/CPU overwrite glitches on moving 2D sprites) */
 #define BG_RING_N 3
@@ -152,6 +199,7 @@ static unsigned g_last_3d_gdi_seq;
 static uint32_t g_last_flip_back_gen;
 static int g_flip_back_dirty;
 static int g_sw_dirty;
+static int g_last_presented_3d;
 
 /* Triangle batch buffer */
 static vita_vtx_t g_vtx[MAX_BATCH_VERTS];
@@ -159,13 +207,17 @@ static int g_vtx_count;
 static batch_key_t g_batch_key;
 
 /* Presentation pacing & 1-second profiling counters */
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
 extern volatile unsigned hle_dbg_yields;
+extern ptrdiff_t g_mem_base;
+#elif RE3_VITA_ENABLE_SNAP
+extern ptrdiff_t g_mem_base;
+#endif
+#if RE3_VITA_ENABLE_HOT
 extern uint32_t g_cur_func;
-extern const char *g_cur_import;
 
 /* Lightweight 500 Hz sampler of g_cur_func to pinpoint multi-enemy CPU hotspots */
-#define HOT_SLOTS 128
+#define HOT_SLOTS 512
 static struct { uint32_t va; uint32_t hits; } g_hot[HOT_SLOTS];
 static volatile uint32_t g_hot_total;
 static volatile uint32_t g_hot_reset;
@@ -221,16 +273,32 @@ static void hot_sampler_log_and_reset(int do_log) {
 #endif
 static unsigned g_shown_seq = ~0u;
 static uint32_t g_last_present_ms;
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
 static uint32_t g_frames_presented;
 static uint32_t g_scenes_drawn;
 static uint32_t g_tris_drawn;
 static uint32_t g_bg_uploads;
+#endif
+#if RE3_VITA_ENABLE_PERF
 static uint64_t g_perf_t0_us;
 static uint32_t g_perf_frames, g_perf_scenes, g_perf_tris, g_perf_culled, g_perf_prims, g_perf_batches;
 static uint32_t g_perf_tex_up, g_perf_bg_up, g_perf_gpu_blits, g_perf_sw_tris, g_perf_xyz_draws;
 static unsigned g_perf_yields0;
 static uint64_t g_perf_swap_us, g_perf_gl_us, g_perf_tex_us, g_perf_bg2d_us, g_perf_d3d_us, g_perf_d3d_sub_us;
+#endif
+#if RE3_VITA_ENABLE_SNAP
+extern volatile uint32_t g_esp_drift_hits;
+extern const char *g_esp_drift_last_site;
+extern int32_t g_esp_drift_last_delta;
+
+/* Minimal [snap] window counters (reset after each snapshot line) */
+static uint32_t g_snap_draws3d, g_snap_tris_lin, g_snap_tris_2d, g_snap_cull3d;
+static uint32_t g_snap_f3d, g_snap_f2d;
+static int g_snap_clip_valid, g_snap_clip_l, g_snap_clip_t, g_snap_clip_r, g_snap_clip_b;
+static int g_snap_lin_valid, g_snap_lin_zfunc, g_snap_lin_ztest, g_snap_lin_zwrite;
+static int g_snap_lin_afunc, g_snap_lin_cull;
+static uint8_t g_snap_lin_aref;
+static float g_snap_lin_zmin, g_snap_lin_zmax;
 #endif
 
 static const float k_quad_pos[16] = {
@@ -245,6 +313,15 @@ static const float k_quad_uv[8] = {
     0.0f, 1.0f,
     1.0f, 1.0f,
 };
+#if RE3_USE_OFFSCREEN_FBO
+/* vitaGL flips FBO rendering vertically to match OpenGL (top is v=1, bottom is v=0) */
+static const float k_fbo_uv[8] = {
+    0.0f, 1.0f,
+    1.0f, 1.0f,
+    0.0f, 0.0f,
+    1.0f, 0.0f,
+};
+#endif
 
 static const uint8_t k5[32] = {
       0,   8,  16,  25,  33,  41,  49,  58,  66,  74,  82,  90,  99, 107, 115, 123,
@@ -258,7 +335,7 @@ static const uint8_t k6[64] = {
 };
 
 static void log_boot(const char *msg) {
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
     fprintf(stderr, "%s", msg);
     fflush(stderr);
     sceIoSync("ux0:", 0);
@@ -361,7 +438,7 @@ static void upload_bg_if_changed(const uint8_t *px, int w, int h, int pitch, int
         w == g_bg_w && h == g_bg_h && bpp == g_bg_bpp) {
         return; /* Surface content unchanged: skip upload completely */
     }
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
     uint64_t tt0 = sceKernelGetProcessTimeWide();
 #endif
     const uint16_t *rgb565 = prepare_rgb565(px, w, h, pitch, bpp, pal);
@@ -378,7 +455,7 @@ static void upload_bg_if_changed(const uint8_t *px, int w, int h, int pitch, int
     } else {
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, rgb565);
     }
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
     g_perf_bg2d_us += sceKernelGetProcessTimeWide() - tt0;
 #endif
     g_bg_px = px;
@@ -387,21 +464,172 @@ static void upload_bg_if_changed(const uint8_t *px, int w, int h, int pitch, int
     g_bg_w = w;
     g_bg_h = h;
     g_bg_bpp = bpp;
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
     g_bg_uploads++;
+#endif
+#if RE3_VITA_ENABLE_PERF
     g_perf_bg_up++;
 #endif
     g_gl.tex_id = tex;
 }
 
-static void draw_bg_quad(void) {
-#if RE3_VITA_ENABLE_LOG
+#if RE3_USE_OFFSCREEN_FBO
+static void destroy_offscreen_fbo(void) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (g_fbo) { glDeleteFramebuffers(1, &g_fbo); g_fbo = 0; }
+    if (g_fbo_depth) { glDeleteRenderbuffers(1, &g_fbo_depth); g_fbo_depth = 0; }
+    if (g_fbo_tex) { glDeleteTextures(1, &g_fbo_tex); g_fbo_tex = 0; }
+    g_fbo_w = 0;
+    g_fbo_h = 0;
+    g_fbo_ready = 0;
+}
+
+static int try_create_offscreen_fbo(int w, int h) {
+    while (glGetError() != GL_NO_ERROR) {}
+    glGenTextures(1, &g_fbo_tex);
+    glBindTexture(GL_TEXTURE_2D, g_fbo_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    if (glGetError() != GL_NO_ERROR) {
+        destroy_offscreen_fbo();
+        return 0;
+    }
+
+    glGenFramebuffers(1, &g_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fbo_tex, 0);
+
+    glGenRenderbuffers(1, &g_fbo_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, g_fbo_depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_fbo_depth);
+
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    GLenum err = glGetError();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (status != GL_FRAMEBUFFER_COMPLETE || err != GL_NO_ERROR) {
+        destroy_offscreen_fbo();
+        return 0;
+    }
+    g_fbo_w = w;
+    g_fbo_h = h;
+    g_fbo_ready = 1;
+    return 1;
+}
+
+static GLuint compile_glsl_shader(GLenum type, const char *src) {
+    GLuint s = glCreateShader(type);
+    if (!s) return 0;
+    glShaderSource(s, 1, &src, NULL);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+static void init_downsample_shader(void) {
+    /* GLSL source required because vita_present_open enables use_glsl=GL_TRUE */
+    static const char k_ds_vs[] =
+        "attribute vec4 aPos;\n"
+        "attribute vec2 aUV;\n"
+        "varying vec2 vUV;\n"
+        "void main() {\n"
+        "    gl_Position = aPos;\n"
+        "    vUV = aUV;\n"
+        "}\n";
+    /* 4-tap sub-texel bilinear box filter (samples 4 hardware GL_LINEAR neighborhoods) */
+    static const char k_ds_fs[] =
+        "uniform sampler2D uTex;\n"
+        "uniform vec2 uTexel;\n"
+        "varying vec2 vUV;\n"
+        "void main() {\n"
+        "    vec2 d = uTexel * 0.44;\n"
+        "    vec4 c0 = texture2D(uTex, vUV + vec2(-d.x, -d.y));\n"
+        "    vec4 c1 = texture2D(uTex, vUV + vec2( d.x, -d.y));\n"
+        "    vec4 c2 = texture2D(uTex, vUV + vec2(-d.x,  d.y));\n"
+        "    vec4 c3 = texture2D(uTex, vUV + vec2( d.x,  d.y));\n"
+        "    gl_FragColor = (c0 + c1 + c2 + c3) * 0.25;\n"
+        "}\n";
+    GLuint vs = compile_glsl_shader(GL_VERTEX_SHADER, k_ds_vs);
+    GLuint fs = compile_glsl_shader(GL_FRAGMENT_SHADER, k_ds_fs);
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        return;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glBindAttribLocation(prog, 0, "aPos");
+    glBindAttribLocation(prog, 1, "aUV");
+    glLinkProgram(prog);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    if (!ok) {
+        glDeleteProgram(prog);
+        return;
+    }
+    g_ds_prog = prog;
+    g_ds_u_tex = glGetUniformLocation(prog, "uTex");
+    g_ds_u_texel = glGetUniformLocation(prog, "uTexel");
+}
+
+static void init_offscreen_fbo(void) {
+    size_t free_cdram = vglMemFree(VGL_MEM_VRAM);
+    if (free_cdram >= FBO_HI_MIN_VRAM && try_create_offscreen_fbo(FBO_HI_W, FBO_HI_H)) {
+        init_downsample_shader();
+        fprintf(stderr, "[vita-fbo] init 1280x960 OK (cdram_before=%u bytes, cdram_after=%u bytes, shader=%s)\n",
+                (unsigned)free_cdram, (unsigned)vglMemFree(VGL_MEM_VRAM),
+                g_ds_prog ? "4tap-cg" : "gl_linear-ff");
+        fflush(stderr);
+        sceIoSync("ux0:", 0);
+        return;
+    }
+    size_t free_after_hi = vglMemFree(VGL_MEM_VRAM);
+    if (free_after_hi >= FBO_LO_MIN_VRAM && try_create_offscreen_fbo(FBO_LO_W, FBO_LO_H)) {
+        init_downsample_shader();
+        fprintf(stderr, "[vita-fbo] fallback 1024x768 OK (cdram_before=%u bytes, cdram_after=%u bytes, shader=%s)\n",
+                (unsigned)free_after_hi, (unsigned)vglMemFree(VGL_MEM_VRAM),
+                g_ds_prog ? "4tap-cg" : "gl_linear-ff");
+        fflush(stderr);
+        sceIoSync("ux0:", 0);
+        return;
+    }
+    fprintf(stderr, "[vita-fbo] disabled -> direct 960x544 fallback (free_cdram=%u bytes)\n",
+            (unsigned)vglMemFree(VGL_MEM_VRAM));
+    fflush(stderr);
+    sceIoSync("ux0:", 0);
+}
+#endif
+
+static inline void get_scene_rect(int *vx, int *vy, int *vw, int *vh,
+                                  int *sx, int *sy, int *sw, int *sh) {
+    if (g_fbo_ready) {
+        *vx = 0; *vy = 0; *vw = g_fbo_w; *vh = g_fbo_h;
+        *sx = 0; *sy = 0; *sw = g_fbo_w; *sh = g_fbo_h;
+    } else {
+        *vx = g_vp_x; *vy = g_vp_y; *vw = g_vp_w; *vh = g_vp_h;
+        *sx = g_sc_x; *sy = g_sc_y; *sw = g_sc_w; *sh = g_sc_h;
+    }
+}
+
+static void draw_bg_quad_rect(int vx, int vy, int vw, int vh, int sx, int sy, int sw, int sh) {
+#if RE3_VITA_ENABLE_PERF
     uint64_t t0 = sceKernelGetProcessTimeWide();
 #endif
     gl_cache_invalidate();
-    glViewport(g_vp_x, g_vp_y, g_vp_w, g_vp_h);
+    glViewport(vx, vy, vw, vh);
     glEnable(GL_SCISSOR_TEST);
-    glScissor(g_sc_x, g_sc_y, g_sc_w, g_sc_h);
+    glScissor(sx, sy, sw, sh);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glDisable(GL_BLEND);
@@ -417,9 +645,19 @@ static void draw_bg_quad(void) {
     glVertexPointer(4, GL_FLOAT, 0, k_quad_pos);
     glTexCoordPointer(2, GL_FLOAT, 0, k_quad_uv);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
     g_perf_bg2d_us += sceKernelGetProcessTimeWide() - t0;
 #endif
+}
+
+static void draw_bg_quad_scene(void) {
+    int vx, vy, vw, vh, sx, sy, sw, sh;
+    get_scene_rect(&vx, &vy, &vw, &vh, &sx, &sy, &sw, &sh);
+    draw_bg_quad_rect(vx, vy, vw, vh, sx, sy, sw, sh);
+}
+
+static void draw_bg_quad_screen(void) {
+    draw_bg_quad_rect(g_vp_x, g_vp_y, g_vp_w, g_vp_h, g_sc_x, g_sc_y, g_sc_w, g_sc_h);
 }
 
 /* ---- DirectDraw hooks for zero-copy 2D background blits ---- */
@@ -451,8 +689,10 @@ static int on_surf_blit(surf_t *d, int dl, int dt, int dr, int db,
         s->w == d->w && s->h == d->h && s->bpp == d->bpp) {
         g_deferred_bg_dst = d;
         g_deferred_bg_src = s;
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
         g_perf_gpu_blits++;
+#endif
+#if RE3_VITA_ENABLE_DIAG_LOG
         if (!g_logged_blit) {
             g_logged_blit = 1;
             fprintf(stderr, "[vita] first GPU 2D blit intercepted (%dx%d %dbpp primary=%d)\n",
@@ -498,6 +738,7 @@ static void on_surf_dirty(surf_t *s, int x0, int y0, int x1, int y1) {
     vita_tex_t *vt = (vita_tex_t *)s->gpu;
     int tiled1k = (s->w == 1024 && s->h == 1024);
     for (int slot = 0; slot < 2; slot++) {
+        vt->stable_count[slot] = 0;
         if (x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0) {
             vt->dirty_full[slot] = 1;
             vt->dirty_tiles[slot] = 0xFFFFu;
@@ -655,21 +896,29 @@ static void conv_4444_to_4444gl_neon(uint16_t *dst, const uint16_t *src, size_t 
 }
 
 /* ---- 3D texture cache in Vita VRAM (dual slots: [0]=opaque, [1]=colorkeyed) ---- */
-static GLuint get_gl_texture(surf_t *s, int colorkey, int wrap_u, int wrap_v) {
-    if (!s || !s->px || s->w <= 0 || s->h <= 0) return 0;
+static vita_tex_t *get_or_alloc_vita_tex(surf_t *s) {
     vita_tex_t *vt = (vita_tex_t *)s->gpu;
     if (!vt) {
         vt = (vita_tex_t *)calloc(1, sizeof *vt);
-        if (!vt) return 0;
+        if (!vt) return NULL;
         vt->wrap_u[0] = vt->wrap_u[1] = -1;
         vt->wrap_v[0] = vt->wrap_v[1] = -1;
+        vt->filter[0] = vt->filter[1] = -1;
+        memset(vt->tile_filter, -1, sizeof vt->tile_filter);
         s->gpu = vt;
     }
+    return vt;
+}
+
+static GLuint get_gl_texture(surf_t *s, int colorkey, int wrap_u, int wrap_v, int linear) {
+    if (!s || !s->px || s->w <= 0 || s->h <= 0) return 0;
+    vita_tex_t *vt = get_or_alloc_vita_tex(s);
+    if (!vt) return 0;
 
     int slot = (colorkey && s->ck_src) ? 1 : 0;
     if (!vt->gl_tex[slot]) {
         glGenTextures(1, &vt->gl_tex[slot]);
-        vt->wrap_u[slot] = vt->wrap_v[slot] = -1;
+        vt->wrap_u[slot] = vt->wrap_v[slot] = vt->filter[slot] = -1;
     }
     GLuint tid = vt->gl_tex[slot];
 
@@ -679,7 +928,7 @@ static GLuint get_gl_texture(surf_t *s, int colorkey, int wrap_u, int wrap_v) {
     }
 
     if (vt->gen[slot] != s->gen || vt->w[slot] != s->w || vt->h[slot] != s->h) {
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
         uint64_t tt0 = sceKernelGetProcessTimeWide();
         g_perf_tex_up++;
 #endif
@@ -938,14 +1187,12 @@ static GLuint get_gl_texture(surf_t *s, int colorkey, int wrap_u, int wrap_v) {
             pixels = g_rgba_stage;
         }
 
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF && RE3_VITA_ENABLE_DIAG_LOG
         uint64_t tt1 = sceKernelGetProcessTimeWide();
 #endif
         /* Always use glTexImage2D so vitaGL orphans in-flight VRAM textures to its Core-2 GC
          * instead of stalling the render thread in glTexSubImage2D waiting for the GPU. */
         glTexImage2D(GL_TEXTURE_2D, 0, fmt, s->w, s->h, 0, fmt, type, pixels);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         vt->gen[slot] = s->gen;
         vt->w[slot] = s->w;
         vt->h[slot] = s->h;
@@ -953,9 +1200,11 @@ static GLuint get_gl_texture(surf_t *s, int colorkey, int wrap_u, int wrap_v) {
         vt->type[slot] = type;
         vt->wrap_u[slot] = -1;
         vt->wrap_v[slot] = -1;
-#if RE3_VITA_ENABLE_LOG
+        vt->filter[slot] = -1;
+#if RE3_VITA_ENABLE_PERF
         uint64_t tt2 = sceKernelGetProcessTimeWide();
         g_perf_tex_us += tt2 - tt0;
+#if RE3_VITA_ENABLE_DIAG_LOG
         if (tt2 - tt0 > 12000ull) {
             static int s_slow_tex_logs;
             if (s_slow_tex_logs < 10) {
@@ -967,8 +1216,15 @@ static GLuint get_gl_texture(surf_t *s, int colorkey, int wrap_u, int wrap_v) {
             }
         }
 #endif
+#endif
     }
 
+    if (vt->filter[slot] != linear) {
+        GLint f = linear ? GL_LINEAR : GL_NEAREST;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+        vt->filter[slot] = linear;
+    }
     if (vt->wrap_u[slot] != wrap_u) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_u ? GL_REPEAT : GL_CLAMP_TO_EDGE);
         vt->wrap_u[slot] = wrap_u;
@@ -978,6 +1234,36 @@ static GLuint get_gl_texture(surf_t *s, int colorkey, int wrap_u, int wrap_v) {
         vt->wrap_v[slot] = wrap_v;
     }
     return tid;
+}
+
+static int atlas_use_unified(surf_t *s, int colorkey) {
+    if (!s) return 0;
+    vita_tex_t *vt = get_or_alloc_vita_tex(s);
+    if (!vt) return 0;
+    int slot = (colorkey && s->ck_src) ? 1 : 0;
+    if (vt->stable_gen[slot] != s->gen) {
+        vt->stable_gen[slot] = s->gen;
+        vt->stable_frame[slot] = g_present_frame_seq;
+        vt->stable_count[slot] = 0;
+    } else if (vt->stable_frame[slot] != g_present_frame_seq) {
+        vt->stable_frame[slot] = g_present_frame_seq;
+        if (vt->stable_count[slot] < 255u) vt->stable_count[slot]++;
+    }
+    return vt->stable_count[slot] >= 2u;
+}
+
+static inline void clamp_uv_to_tile_inset(vita_vtx_t *o0, vita_vtx_t *o1, vita_vtx_t *o2, int tile) {
+    float tx0 = (float)(tile & 3) * 0.25f + (0.5f / 1024.0f);
+    float tx1 = (float)((tile & 3) + 1) * 0.25f - (0.5f / 1024.0f);
+    float ty0 = (float)(tile >> 2) * 0.25f + (0.5f / 1024.0f);
+    float ty1 = (float)((tile >> 2) + 1) * 0.25f - (0.5f / 1024.0f);
+    vita_vtx_t *vs[3] = { o0, o1, o2 };
+    for (int k = 0; k < 3; k++) {
+        if (vs[k]->u < tx0) vs[k]->u = tx0;
+        else if (vs[k]->u > tx1) vs[k]->u = tx1;
+        if (vs[k]->v < ty0) vs[k]->v = ty0;
+        else if (vs[k]->v > ty1) vs[k]->v = ty1;
+    }
 }
 
 static inline int is_tiled_atlas(const surf_t *s) {
@@ -1004,16 +1290,10 @@ static inline int pick_atlas_tile(const surf_t *s,
 }
 
 /* ---- Independent 256x256 tile upload for 1024x1024 atlases (128KB vs 2MB!) ---- */
-static GLuint get_gl_tile_texture(surf_t *s, int colorkey, int tile) {
+static GLuint get_gl_tile_texture(surf_t *s, int colorkey, int tile, int linear) {
     if (!s || !s->px || (unsigned)tile >= 16u) return 0;
-    vita_tex_t *vt = (vita_tex_t *)s->gpu;
-    if (!vt) {
-        vt = (vita_tex_t *)calloc(1, sizeof *vt);
-        if (!vt) return 0;
-        vt->wrap_u[0] = vt->wrap_u[1] = -1;
-        vt->wrap_v[0] = vt->wrap_v[1] = -1;
-        s->gpu = vt;
-    }
+    vita_tex_t *vt = get_or_alloc_vita_tex(s);
+    if (!vt) return 0;
 
     int slot = (colorkey && s->ck_src) ? 1 : 0;
     if (vt->tile_px[slot] != s->px || vt->tile_w[slot] != s->w || vt->tile_h[slot] != s->h) {
@@ -1024,6 +1304,7 @@ static GLuint get_gl_tile_texture(surf_t *s, int colorkey, int tile) {
     }
     if (!vt->tile_tex[slot][tile]) {
         glGenTextures(1, &vt->tile_tex[slot][tile]);
+        vt->tile_filter[slot][tile] = -1;
     }
     GLuint tid = vt->tile_tex[slot][tile];
     if (!g_gl.valid || g_gl.tex_id != tid) {
@@ -1032,7 +1313,7 @@ static GLuint get_gl_tile_texture(surf_t *s, int colorkey, int tile) {
     }
 
     if (!vt->tile_valid[slot][tile]) {
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
         uint64_t tt0 = sceKernelGetProcessTimeWide();
         g_perf_tex_up++;
 #endif
@@ -1088,14 +1369,19 @@ static GLuint get_gl_tile_texture(surf_t *s, int colorkey, int tile) {
 
         /* Orphan-safe 128 KB upload (16x smaller than 2 MB full atlas, zero blink/tearing) */
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0, GL_RGBA, type, g_tile256_stage);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         vt->tile_valid[slot][tile] = 1;
-#if RE3_VITA_ENABLE_LOG
+        vt->tile_filter[slot][tile] = -1;
+#if RE3_VITA_ENABLE_PERF
         g_perf_tex_us += sceKernelGetProcessTimeWide() - tt0;
 #endif
+    }
+    if (vt->tile_filter[slot][tile] != linear) {
+        GLint f = linear ? GL_LINEAR : GL_NEAREST;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+        vt->tile_filter[slot][tile] = (int8_t)linear;
     }
     return tid;
 }
@@ -1137,17 +1423,29 @@ static void begin_gpu_frame(void) {
     if (g_frame_started) return;
     drain_dead_textures();
 
-    /* Clear full 960x544 display (clean black pillarboxes) and reset depth buffer */
-    glDisable(GL_SCISSOR_TEST);
-    glViewport(0, 0, VITA_W, VITA_H);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glDepthMask(GL_TRUE);
-    glClearDepthf(1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    if (g_fbo_ready) {
+        glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, g_fbo_w, g_fbo_h);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glDepthMask(GL_TRUE);
+        glClearDepthf(1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, g_fbo_w, g_fbo_h);
+    } else {
+        /* Clear full 960x544 display (clean black pillarboxes) and reset depth buffer */
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, VITA_W, VITA_H);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glDepthMask(GL_TRUE);
+        glClearDepthf(1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    glViewport(g_vp_x, g_vp_y, g_vp_w, g_vp_h);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(g_sc_x, g_sc_y, g_sc_w, g_sc_h);
+        glViewport(g_vp_x, g_vp_y, g_vp_w, g_vp_h);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(g_sc_x, g_sc_y, g_sc_w, g_sc_h);
+    }
     gl_cache_invalidate();
     g_frame_started = 1;
     g_target_bg_drawn = 0;
@@ -1155,22 +1453,28 @@ static void begin_gpu_frame(void) {
 
 static void flush_batch(void) {
     if (g_vtx_count <= 0) return;
+#if RE3_VITA_ENABLE_PERF
+    uint64_t gl_t0 = sceKernelGetProcessTimeWide();
+    uint64_t tex_us0 = g_perf_tex_us;
+#endif
 
     const batch_key_t *k = &g_batch_key;
     int full = !g_gl.valid;
+    int vx, vy, vw, vh, sx, sy, sw, sh;
+    get_scene_rect(&vx, &vy, &vw, &vh, &sx, &sy, &sw, &sh);
 
-    if (full || g_gl.vp_x != g_vp_x || g_gl.vp_y != g_vp_y || g_gl.vp_w != g_vp_w || g_gl.vp_h != g_vp_h) {
-        glViewport(g_vp_x, g_vp_y, g_vp_w, g_vp_h);
+    if (full || g_gl.vp_x != vx || g_gl.vp_y != vy || g_gl.vp_w != vw || g_gl.vp_h != vh) {
+        glViewport(vx, vy, vw, vh);
         glEnable(GL_SCISSOR_TEST);
-        glScissor(g_sc_x, g_sc_y, g_sc_w, g_sc_h);
-        g_gl.vp_x = g_vp_x; g_gl.vp_y = g_vp_y; g_gl.vp_w = g_vp_w; g_gl.vp_h = g_vp_h;
+        glScissor(sx, sy, sw, sh);
+        g_gl.vp_x = vx; g_gl.vp_y = vy; g_gl.vp_w = vw; g_gl.vp_h = vh;
     }
 
     int want_tex = 0;
     if (k->tex && k->tex_env != 0) {
         GLuint tid = (k->tile >= 0)
-            ? get_gl_tile_texture(k->tex, k->colorkey, k->tile)
-            : get_gl_texture(k->tex, k->colorkey, k->wrap_u, k->wrap_v);
+            ? get_gl_tile_texture(k->tex, k->colorkey, k->tile, k->linear)
+            : get_gl_texture(k->tex, k->colorkey, k->wrap_u, k->wrap_v, k->linear);
         if (tid) {
             want_tex = 1;
             if (full || !g_gl.tex_on) {
@@ -1278,32 +1582,69 @@ static void flush_batch(void) {
     }
     g_gl.valid = 1;
 
+#if RE3_VITA_ENABLE_SNAP
+    if (k->linear && g_vtx_count > 0) {
+        float zmin = 1.0f, zmax = 0.0f;
+        for (int vi = 0; vi < g_vtx_count; vi++) {
+            float vw = g_vtx[vi].w;
+            float zd = (vw != 0.0f ? (g_vtx[vi].z / vw) : g_vtx[vi].z) * 0.5f + 0.5f;
+            if (vi == 0 || zd < zmin) zmin = zd;
+            if (vi == 0 || zd > zmax) zmax = zd;
+        }
+        g_snap_lin_valid = 1;
+        g_snap_lin_zfunc = k->zfunc;
+        g_snap_lin_ztest = k->zenable;
+        g_snap_lin_zwrite = k->zwrite;
+        g_snap_lin_afunc = k->alphafunc;
+        g_snap_lin_aref = k->alpharef;
+        g_snap_lin_cull = k->cull;
+        g_snap_lin_zmin = zmin;
+        g_snap_lin_zmax = zmax;
+    }
+#endif
+
     glDrawArrays(GL_TRIANGLES, 0, g_vtx_count);
-#if RE3_VITA_ENABLE_LOG
-    uint32_t tris = (uint32_t)(g_vtx_count / 3);
-    g_tris_drawn += tris;
-    g_perf_tris += tris;
-    g_perf_batches++;
+#if RE3_VITA_ENABLE_DIAG_LOG
+    g_tris_drawn += (uint32_t)(g_vtx_count / 3);
+#endif
+#if RE3_VITA_ENABLE_PERF
+    {
+        uint64_t gl_dt = sceKernelGetProcessTimeWide() - gl_t0;
+        uint64_t tex_dt = g_perf_tex_us - tex_us0;
+        if (gl_dt > tex_dt) g_perf_gl_us += gl_dt - tex_dt;
+        uint32_t tris = (uint32_t)(g_vtx_count / 3);
+        g_perf_tris += tris;
+        g_perf_batches++;
+    }
 #endif
     g_vtx_count = 0;
+}
+
+/* Classify axis-aligned 2D sprite/UI/HUD quad triangles (uniform RHW, one horizontal edge,
+ * one vertical edge) vs perspective 3D mesh triangles. Used both to keep 2D/UI crisp at
+ * GL_NEAREST while enabling GL_LINEAR for 3D geometry, and to apply half-texel UV inset. */
+static inline int is_2d_sprite_tri_uv(float x0, float y0, float rhw0, float u0, float v0,
+                                      float x1, float y1, float rhw1, float u1, float v1,
+                                      float x2, float y2, float rhw2, float u2, float v2) {
+    if (rhw0 != rhw1 || rhw0 != rhw2) {
+        float tol = 1e-4f * fabsf(rhw0);
+        if (tol < 1e-6f) tol = 1e-6f;
+        if (fabsf(rhw0 - rhw1) > tol || fabsf(rhw0 - rhw2) > tol) return 0;
+    }
+    int has_h = (fabsf(y0 - y1) < 0.05f || fabsf(y1 - y2) < 0.05f || fabsf(y0 - y2) < 0.05f);
+    int has_v = (fabsf(x0 - x1) < 0.05f || fabsf(x1 - x2) < 0.05f || fabsf(x0 - x2) < 0.05f);
+    if (!has_h || !has_v) return 0;
+    int uv_h = (fabsf(v0 - v1) < 1e-4f || fabsf(v1 - v2) < 1e-4f || fabsf(v0 - v2) < 1e-4f);
+    int uv_v = (fabsf(u0 - u1) < 1e-4f || fabsf(u1 - u2) < 1e-4f || fabsf(u0 - u2) < 1e-4f);
+    return uv_h && uv_v;
 }
 
 /* Inset UVs by half a texel (0.5 / tex_size) for axis-aligned 2D sprite/UI/background
  * triangles so non-integer 640x480 -> 726x544 scaling never samples neighboring atlas
  * transparent/black border texels (eliminates black seam lines between connected sprites). */
-static inline void inset_2d_sprite_uv(vita_vtx_t *v0, vita_vtx_t *v1, vita_vtx_t *v2,
-                                      float x0, float y0, float rhw0,
-                                      float x1, float y1, float rhw1,
-                                      float x2, float y2, float rhw2,
-                                      const surf_t *tex) {
+static inline void inset_2d_sprite_uv_only(vita_vtx_t *v0, vita_vtx_t *v1, vita_vtx_t *v2,
+                                           const surf_t *tex) {
     if (!tex || tex->w <= 0 || tex->h <= 0) return;
-    if (rhw0 != rhw1 || rhw0 != rhw2) {
-        if (fabsf(rhw0 - rhw1) > 1e-4f || fabsf(rhw0 - rhw2) > 1e-4f) return;
-    }
-    /* Axis-aligned 2D quad triangles always have one horizontal edge and one vertical edge */
-    int has_h = (fabsf(y0 - y1) < 0.05f || fabsf(y1 - y2) < 0.05f || fabsf(y0 - y2) < 0.05f);
-    int has_v = (fabsf(x0 - x1) < 0.05f || fabsf(x1 - x2) < 0.05f || fabsf(x0 - x2) < 0.05f);
-    if (!has_h || !has_v) return;
 
     float umin = v0->u, umax = v0->u;
     if (v1->u < umin) umin = v1->u; else if (v1->u > umax) umax = v1->u;
@@ -1387,11 +1728,11 @@ static void ensure_target_bg_underlay(surf_t *target) {
     if (g_deferred_bg_dst == target && g_deferred_bg_src && g_deferred_bg_src->px) {
         surf_t *src = g_deferred_bg_src;
         upload_bg_if_changed(src->px, src->w, src->h, src->pitch, src->bpp, NULL, src->gen, 0);
-        draw_bg_quad();
+        draw_bg_quad_scene();
         g_target_last_gen = target->gen;
     } else if (target->px && target->gen != g_target_last_gen) {
         upload_bg_if_changed(target->px, target->w, target->h, target->pitch, target->bpp, NULL, target->gen, 0);
-        draw_bg_quad();
+        draw_bg_quad_scene();
         g_target_last_gen = target->gen;
     }
 }
@@ -1528,8 +1869,18 @@ static int gpu_draw_prim(const rstate_t *st, uint32_t type, uint32_t fvf,
     if ((fvf >> 8) & 0xF) off_uv = off;
 
     pthread_mutex_lock(&g_gl_mu);
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_SNAP
+    g_snap_draws3d++;
+    g_snap_clip_valid = 1;
+    g_snap_clip_l = st->clip_l;
+    g_snap_clip_t = st->clip_t;
+    g_snap_clip_r = st->clip_r;
+    g_snap_clip_b = st->clip_b;
+#endif
+#if RE3_VITA_ENABLE_PERF
     uint64_t sub0 = g_perf_gl_us + g_perf_tex_us + g_perf_bg2d_us;
+#endif
+#if RE3_VITA_ENABLE_DIAG_LOG
     if (!g_logged_tri) {
         g_logged_tri = 1;
         fprintf(stderr, "[vita] first 3D GPU primitive (%dx%d tex=%d z=%d)\n",
@@ -1563,18 +1914,16 @@ static int gpu_draw_prim(const rstate_t *st, uint32_t type, uint32_t fvf,
     }
 
     int tiled = (key.tex && off_uv >= 0 && is_tiled_atlas(key.tex));
-    if (tiled) {
-        if (g_vtx_count > 0) {
-            batch_key_t cmp_key = key;
+    int unified = (tiled && atlas_use_unified(key.tex, key.colorkey));
+    int tile_split = (tiled && !unified);
+    if (g_vtx_count > 0) {
+        batch_key_t cmp_key = key;
+        cmp_key.linear = g_batch_key.linear;
+        if (tile_split) {
             cmp_key.tile = g_batch_key.tile;
             if (g_batch_key.tile >= 0) { cmp_key.wrap_u = 0; cmp_key.wrap_v = 0; }
-            if (memcmp(&cmp_key, &g_batch_key, sizeof cmp_key) != 0) flush_batch();
         }
-    } else {
-        if (g_vtx_count > 0 && memcmp(&key, &g_batch_key, sizeof key) != 0) {
-            flush_batch();
-        }
-        if (g_vtx_count == 0) g_batch_key = key;
+        if (memcmp(&cmp_key, &g_batch_key, sizeof cmp_key) != 0) flush_batch();
     }
 
     float cl = (float)st->clip_l, ct = (float)st->clip_t;
@@ -1617,22 +1966,32 @@ static int gpu_draw_prim(const rstate_t *st, uint32_t type, uint32_t fvf,
         const float *fb = (const float *)(const void *)vb;
         const float *fc = (const float *)(const void *)vc;
         if (tri_culled(fa[0], fa[1], fb[0], fb[1], fc[0], fc[1], cl, ct, cr, cb)) {
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
             g_perf_culled++;
+#endif
+#if RE3_VITA_ENABLE_SNAP
+            g_snap_cull3d++;
 #endif
             continue;
         }
-        if (tiled) {
-            const float *uva = (const float *)(const void *)(va + off_uv);
-            const float *uvb = (const float *)(const void *)(vb + off_uv);
-            const float *uvc = (const float *)(const void *)(vc + off_uv);
+        const float *uva = (off_uv >= 0) ? (const float *)(const void *)(va + off_uv) : NULL;
+        const float *uvb = (off_uv >= 0) ? (const float *)(const void *)(vb + off_uv) : NULL;
+        const float *uvc = (off_uv >= 0) ? (const float *)(const void *)(vc + off_uv) : NULL;
+        int is_2d = (tex && uva)
+            ? is_2d_sprite_tri_uv(fa[0], fa[1], fa[3], uva[0], uva[1],
+                                  fb[0], fb[1], fb[3], uvb[0], uvb[1],
+                                  fc[0], fc[1], fc[3], uvc[0], uvc[1])
+            : 1;
+        int tri_linear = (tex && !is_2d) ? 1 : 0;
+        if (tile_split) {
             int tile = pick_atlas_tile(tex, uva[0], uva[1], uvb[0], uvb[1], uvc[0], uvc[1]);
-            if (g_vtx_count > 0 && (g_vtx_count + 3 > MAX_BATCH_VERTS || g_batch_key.tile != tile)) {
+            if (g_vtx_count > 0 && (g_vtx_count + 3 > MAX_BATCH_VERTS || g_batch_key.tile != tile || g_batch_key.linear != tri_linear)) {
                 flush_batch();
             }
             if (g_vtx_count == 0) {
                 g_batch_key = key;
                 g_batch_key.tile = tile;
+                g_batch_key.linear = tri_linear;
                 if (tile >= 0) { g_batch_key.wrap_u = 0; g_batch_key.wrap_v = 0; }
             }
             vita_vtx_t *o0 = &g_vtx[g_vtx_count + 0];
@@ -1641,7 +2000,7 @@ static int gpu_draw_prim(const rstate_t *st, uint32_t type, uint32_t fvf,
             emit_raw_xyzrhw(o0, va, va, off_dif, off_uv, sx, sy, force_a_opaque, use_tf_rgb, use_tf_a, tf_r, tf_g, tf_b, tf_a);
             emit_raw_xyzrhw(o1, vb, flat ? va : vb, off_dif, off_uv, sx, sy, force_a_opaque, use_tf_rgb, use_tf_a, tf_r, tf_g, tf_b, tf_a);
             emit_raw_xyzrhw(o2, vc, flat ? va : vc, off_dif, off_uv, sx, sy, force_a_opaque, use_tf_rgb, use_tf_a, tf_r, tf_g, tf_b, tf_a);
-            inset_2d_sprite_uv(o0, o1, o2, fa[0], fa[1], fa[3], fb[0], fb[1], fb[3], fc[0], fc[1], fc[3], tex);
+            if (is_2d) inset_2d_sprite_uv_only(o0, o1, o2, tex);
             if (tile >= 0) {
                 float ox = (float)(tile & 3);
                 float oy = (float)(tile >> 2);
@@ -1650,9 +2009,12 @@ static int gpu_draw_prim(const rstate_t *st, uint32_t type, uint32_t fvf,
                 o2->u = o2->u * 4.0f - ox; o2->v = o2->v * 4.0f - oy;
             }
         } else {
-            if (g_vtx_count + 3 > MAX_BATCH_VERTS) {
+            if (g_vtx_count > 0 && (g_vtx_count + 3 > MAX_BATCH_VERTS || g_batch_key.linear != tri_linear)) {
                 flush_batch();
+            }
+            if (g_vtx_count == 0) {
                 g_batch_key = key;
+                g_batch_key.linear = tri_linear;
             }
             vita_vtx_t *o0 = &g_vtx[g_vtx_count + 0];
             vita_vtx_t *o1 = &g_vtx[g_vtx_count + 1];
@@ -1660,18 +2022,25 @@ static int gpu_draw_prim(const rstate_t *st, uint32_t type, uint32_t fvf,
             emit_raw_xyzrhw(o0, va, va, off_dif, off_uv, sx, sy, force_a_opaque, use_tf_rgb, use_tf_a, tf_r, tf_g, tf_b, tf_a);
             emit_raw_xyzrhw(o1, vb, flat ? va : vb, off_dif, off_uv, sx, sy, force_a_opaque, use_tf_rgb, use_tf_a, tf_r, tf_g, tf_b, tf_a);
             emit_raw_xyzrhw(o2, vc, flat ? va : vc, off_dif, off_uv, sx, sy, force_a_opaque, use_tf_rgb, use_tf_a, tf_r, tf_g, tf_b, tf_a);
-            if (tex && off_uv >= 0) {
-                inset_2d_sprite_uv(o0, o1, o2, fa[0], fa[1], fa[3], fb[0], fb[1], fb[3], fc[0], fc[1], fc[3], tex);
+            if (is_2d && tex && off_uv >= 0) {
+                inset_2d_sprite_uv_only(o0, o1, o2, tex);
+            } else if (unified && tri_linear && uva) {
+                int tile = pick_atlas_tile(tex, uva[0], uva[1], uvb[0], uvb[1], uvc[0], uvc[1]);
+                if (tile >= 0) clamp_uv_to_tile_inset(o0, o1, o2, tile);
             }
         }
         g_vtx_count += 3;
+#if RE3_VITA_ENABLE_SNAP
+        if (tri_linear) g_snap_tris_lin++;
+        else            g_snap_tris_2d++;
+#endif
         tris++;
     }
     if (tris > 0) {
         g_frame_has_3d = 1;
         g_frame_has_color = 1;
     }
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
     g_perf_d3d_sub_us += (g_perf_gl_us + g_perf_tex_us + g_perf_bg2d_us) - sub0;
 #endif
     pthread_mutex_unlock(&g_gl_mu);
@@ -1679,7 +2048,7 @@ static int gpu_draw_prim(const rstate_t *st, uint32_t type, uint32_t fvf,
 }
 
 static void gpu_record_draw(uint64_t draw_us, int is_xyz) {
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
     g_perf_d3d_us += draw_us;
     g_perf_prims++;
     if (is_xyz) g_perf_xyz_draws++;
@@ -1694,7 +2063,7 @@ static void gpu_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
         d3d_raster_prepare((rstate_t *)st);
         d3d_raster_submit_triangle(st, a, b, c);
         g_sw_dirty = 1;
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
         g_perf_sw_tris++;
 #endif
         return;
@@ -1702,15 +2071,28 @@ static void gpu_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
 
     if (tri_culled(a->x, a->y, b->x, b->y, c->x, c->y,
                    (float)st->clip_l, (float)st->clip_t, (float)st->clip_r, (float)st->clip_b)) {
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
         g_perf_culled++;
+#endif
+#if RE3_VITA_ENABLE_SNAP
+        g_snap_cull3d++;
 #endif
         return;
     }
 
     pthread_mutex_lock(&g_gl_mu);
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_SNAP
+    g_snap_draws3d++;
+    g_snap_clip_valid = 1;
+    g_snap_clip_l = st->clip_l;
+    g_snap_clip_t = st->clip_t;
+    g_snap_clip_r = st->clip_r;
+    g_snap_clip_b = st->clip_b;
+#endif
+#if RE3_VITA_ENABLE_PERF
     uint64_t sub0 = g_perf_gl_us + g_perf_tex_us + g_perf_bg2d_us;
+#endif
+#if RE3_VITA_ENABLE_DIAG_LOG
     if (!g_logged_tri) {
         g_logged_tri = 1;
         fprintf(stderr, "[vita] first 3D GPU triangle (%dx%d tex=%d z=%d)\n",
@@ -1742,9 +2124,15 @@ static void gpu_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
     emit_vtx(&tv[1], b, cb, inv_w, inv_h, force_a_opaque, use_tf_rgb, use_tf_a, st->tfactor);
     emit_vtx(&tv[2], c, cc, inv_w, inv_h, force_a_opaque, use_tf_rgb, use_tf_a, st->tfactor);
     if (key.tex) {
-        inset_2d_sprite_uv(&tv[0], &tv[1], &tv[2], a->x, a->y, a->rhw, b->x, b->y, b->rhw, c->x, c->y, c->rhw, key.tex);
-        int tile = pick_atlas_tile(key.tex, tv[0].u, tv[0].v, tv[1].u, tv[1].v, tv[2].u, tv[2].v);
-        if (tile >= 0) {
+        int is_2d = is_2d_sprite_tri_uv(a->x, a->y, a->rhw, a->u, a->v,
+                                        b->x, b->y, b->rhw, b->u, b->v,
+                                        c->x, c->y, c->rhw, c->u, c->v);
+        key.linear = is_2d ? 0 : 1;
+        if (is_2d) inset_2d_sprite_uv_only(&tv[0], &tv[1], &tv[2], key.tex);
+        int tiled = is_tiled_atlas(key.tex);
+        int unified = (tiled && atlas_use_unified(key.tex, key.colorkey));
+        int tile = tiled ? pick_atlas_tile(key.tex, tv[0].u, tv[0].v, tv[1].u, tv[1].v, tv[2].u, tv[2].v) : -1;
+        if (tile >= 0 && !unified) {
             key.tile = tile;
             key.wrap_u = 0;
             key.wrap_v = 0;
@@ -1753,6 +2141,8 @@ static void gpu_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
             tv[0].u = tv[0].u * 4.0f - ox; tv[0].v = tv[0].v * 4.0f - oy;
             tv[1].u = tv[1].u * 4.0f - ox; tv[1].v = tv[1].v * 4.0f - oy;
             tv[2].u = tv[2].u * 4.0f - ox; tv[2].v = tv[2].v * 4.0f - oy;
+        } else if (unified && key.linear && tile >= 0) {
+            clamp_uv_to_tile_inset(&tv[0], &tv[1], &tv[2], tile);
         }
     }
 
@@ -1765,9 +2155,13 @@ static void gpu_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
     g_vtx[g_vtx_count + 1] = tv[1];
     g_vtx[g_vtx_count + 2] = tv[2];
     g_vtx_count += 3;
+#if RE3_VITA_ENABLE_SNAP
+    if (key.linear) g_snap_tris_lin++;
+    else            g_snap_tris_2d++;
+#endif
     g_frame_has_3d = 1;
     g_frame_has_color = 1;
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
     g_perf_d3d_sub_us += (g_perf_gl_us + g_perf_tex_us + g_perf_bg2d_us) - sub0;
 #endif
     pthread_mutex_unlock(&g_gl_mu);
@@ -1821,7 +2215,7 @@ static void gpu_clear(surf_t *target, int l, int t, int r, int b, uint32_t flags
     }
 
     pthread_mutex_lock(&g_gl_mu);
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
     if (!g_logged_clear) {
         g_logged_clear = 1;
         fprintf(stderr, "[vita] first GPU clear (%dx%d flags=0x%X)\n", target->w, target->h, flags);
@@ -1832,24 +2226,28 @@ static void gpu_clear(surf_t *target, int l, int t, int r, int b, uint32_t flags
     flush_batch();
     begin_gpu_frame();
 
+    int vx, vy, vw, vh, sc_x, sc_y, sc_w, sc_h;
+    get_scene_rect(&vx, &vy, &vw, &vh, &sc_x, &sc_y, &sc_w, &sc_h);
+    int bound_w = g_fbo_ready ? g_fbo_w : VITA_W;
+    int bound_h = g_fbo_ready ? g_fbo_h : VITA_H;
     int full = (l <= 0 && t <= 0 && r >= target->w && b >= target->h);
     int sx0, sx1, sy_top, sy_bot;
     if (!full) {
-        sx0 = g_vp_x + (l * g_vp_w) / target->w;
-        sx1 = g_vp_x + (r * g_vp_w + target->w - 1) / target->w;
-        sy_top = g_vp_y + (t * g_vp_h) / target->h;
-        sy_bot = g_vp_y + (b * g_vp_h + target->h - 1) / target->h;
+        sx0 = vx + (l * vw) / target->w;
+        sx1 = vx + (r * vw + target->w - 1) / target->w;
+        sy_top = vy + (t * vh) / target->h;
+        sy_bot = vy + (b * vh + target->h - 1) / target->h;
     } else {
-        sx0 = g_vp_x; sx1 = g_vp_x + g_vp_w;
-        sy_top = g_vp_y; sy_bot = g_vp_y + g_vp_h;
+        sx0 = vx; sx1 = vx + vw;
+        sy_top = vy; sy_bot = vy + vh;
     }
     if (sx0 < 0) sx0 = 0;
-    if (sx1 > VITA_W) sx1 = VITA_W;
+    if (sx1 > bound_w) sx1 = bound_w;
     if (sy_top < 0) sy_top = 0;
-    if (sy_bot > VITA_H) sy_bot = VITA_H;
+    if (sy_bot > bound_h) sy_bot = bound_h;
     int gl_w = sx1 - sx0;
     int gl_h = sy_bot - sy_top;
-    int gl_y = VITA_H - sy_bot;
+    int gl_y = bound_h - sy_bot;
     if (gl_w <= 0 || gl_h <= 0) { pthread_mutex_unlock(&g_gl_mu); return; }
     glEnable(GL_SCISSOR_TEST);
     glScissor(sx0, gl_y, gl_w, gl_h);
@@ -1879,7 +2277,7 @@ static void gpu_clear(surf_t *target, int l, int t, int r, int b, uint32_t flags
     if (mask) {
         glClear(mask);
     }
-    glScissor(g_sc_x, g_sc_y, g_sc_w, g_sc_h);
+    glScissor(sc_x, sc_y, sc_w, sc_h);
     gl_cache_invalidate();
     g_frame_has_3d = 1;
     pthread_mutex_unlock(&g_gl_mu);
@@ -1931,6 +2329,64 @@ static void draw_43_pillarbox_masks(void) {
     glScissor(g_sc_x, g_sc_y, g_sc_w, g_sc_h);
 }
 
+#if RE3_USE_OFFSCREEN_FBO
+static void present_fbo_to_screen(void) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl_cache_invalidate();
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, VITA_W, VITA_H);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_DEPTH_TEST);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glViewport(g_vp_x, g_vp_y, g_vp_w, g_vp_h);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(g_sc_x, g_sc_y, g_sc_w, g_sc_h);
+    glDisable(GL_BLEND);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, g_fbo_tex);
+
+    if (g_ds_prog) {
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glUseProgram(g_ds_prog);
+        if (g_ds_u_tex >= 0) glUniform1i(g_ds_u_tex, 0);
+        if (g_ds_u_texel >= 0) glUniform2f(g_ds_u_texel, 1.0f / (float)g_fbo_w, 1.0f / (float)g_fbo_h);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, k_quad_pos);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, k_fbo_uv);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisableVertexAttribArray(0);
+        glDisableVertexAttribArray(1);
+        glUseProgram(0);
+    } else {
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(4, GL_FLOAT, 0, k_quad_pos);
+        glTexCoordPointer(2, GL_FLOAT, 0, k_fbo_uv);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+}
+#endif
+
+#if RE3_VITA_ENABLE_SNAP
+static void snap_tick(void);
+#else
+static inline void snap_tick(void) {}
+#endif
+#if RE3_VITA_ENABLE_PERF
+static void perf_tick(void);
+#else
+static inline void perf_tick(void) {}
+#endif
+
 static void gpu_end_scene(surf_t *target) {
     if (g_sw_dirty) {
         d3d_raster_flush();
@@ -1939,8 +2395,10 @@ static void gpu_end_scene(surf_t *target) {
     if (!gl_ready() || !is_display_surf(target)) return;
     pthread_mutex_lock(&g_gl_mu);
     flush_batch();
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
     g_perf_scenes++;
+#endif
+#if RE3_VITA_ENABLE_DIAG_LOG
     if (++g_scenes_drawn == 1) {
         fprintf(stderr, "[vita] first 3D GPU scene submitted (%u tris)\n", g_tris_drawn);
         fflush(stderr);
@@ -1950,21 +2408,31 @@ static void gpu_end_scene(surf_t *target) {
     /* Windowed / single-buffered primary render target: present immediately */
     if (target->primary && !target->back && g_frame_has_3d) {
         if (!g_frame_has_color) {
+            if (g_fbo_ready) glBindFramebuffer(GL_FRAMEBUFFER, 0);
             g_frame_started = 0;
             g_frame_has_3d = 0;
             g_target_bg_drawn = 0;
             pthread_mutex_unlock(&g_gl_mu);
             return;
         }
+#if RE3_USE_OFFSCREEN_FBO
+        if (g_fbo_ready) present_fbo_to_screen();
+        else             draw_43_pillarbox_masks();
+#else
         draw_43_pillarbox_masks();
-#if RE3_VITA_ENABLE_LOG
+#endif
+#if RE3_VITA_ENABLE_PERF
         uint64_t ts = sceKernelGetProcessTimeWide();
 #endif
         hle_block_begin();
         vglSwapBuffers(GL_FALSE);
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
         g_perf_swap_us += sceKernelGetProcessTimeWide() - ts;
         g_perf_frames++;
+#endif
+        g_present_frame_seq++;
+#if RE3_VITA_ENABLE_SNAP
+        g_snap_f3d++;
 #endif
         g_frame_started = 0;
         g_frame_has_3d = 0;
@@ -1972,6 +2440,7 @@ static void gpu_end_scene(surf_t *target) {
         g_target_bg_drawn = 0;
         g_last_present_ms = hle_ticks_ms();
         g_last_3d_ms = g_last_present_ms;
+        g_last_presented_3d = 1;
         {
             const uint8_t *dpx = NULL; const uint32_t *dpal = NULL;
             int dw = 0, dh = 0, dp = 0, db = 0; unsigned ds = 0;
@@ -1980,6 +2449,8 @@ static void gpu_end_scene(surf_t *target) {
         }
         pthread_mutex_unlock(&g_gl_mu);
         hle_block_end();
+        perf_tick();
+        snap_tick();
         return;
     }
     pthread_mutex_unlock(&g_gl_mu);
@@ -2008,8 +2479,8 @@ static const d3d_gpu_t g_vita_gpu = {
     .record_draw = gpu_record_draw,
 };
 
+#if RE3_VITA_ENABLE_PERF
 static void perf_tick(void) {
-#if RE3_VITA_ENABLE_LOG
     uint64_t now_us = sceKernelGetProcessTimeWide();
     if (!g_perf_t0_us) {
         g_perf_t0_us = now_us;
@@ -2032,24 +2503,209 @@ static void perf_tick(void) {
     if (logic_ms < 0.0f) logic_ms = 0.0f;
     unsigned dyields = hle_dbg_yields - g_perf_yields0;
 
+    char room_tag[24] = "init";
+    if (g_mem_base) {
+        static const char k_hex[] = "0123456789ABCDEF";
+        const uint8_t *base = (const uint8_t *)g_mem_base;
+        int16_t stage, room, cam;
+        memcpy(&stage, base + 0x00A61146u, sizeof stage);
+        memcpy(&room,  base + 0x00A61148u, sizeof room);
+        memcpy(&cam,   base + 0x00A6114Au, sizeof cam);
+        if (stage >= 0 && stage < 15 && room >= 0 && room <= 0xFF) {
+            snprintf(room_tag, sizeof room_tag, "R%c%c%c/c%d",
+                     k_hex[(stage + 1) & 0xF],
+                     k_hex[(room >> 4) & 0xF],
+                     k_hex[room & 0xF],
+                     (int)cam);
+        }
+    }
+
     float fps = f / sec;
     fprintf(stderr,
-            "[perf] %.1f fps (%.1f ms/f: logic %.1f, bg2d %.1f, d3d %.1f, gl3d %.1f, tex %.1f, swap %.1f) | "
+            "[perf] [%s] %.1f fps (%.1f ms/f: logic %.1f, bg2d %.1f, d3d %.1f, gl3d %.1f, tex %.1f, swap %.1f) | "
             "%.0f tris/f (%.0f cull), %.0f prims/f, %.0f batches/f, %.1f texup/f, %.0f sw/f, %.0f yld/f\n",
-            fps, frame_ms, logic_ms, bg2d_ms, d3d_ms, gl_ms, tex_ms, swap_ms,
+            room_tag, fps, frame_ms, logic_ms, bg2d_ms, d3d_ms, gl_ms, tex_ms, swap_ms,
             (float)g_perf_tris / f, (float)g_perf_culled / f, (float)g_perf_prims / f,
             (float)g_perf_batches / f, (float)g_perf_tex_up / f, (float)g_perf_sw_tris / f,
             (float)dyields / f);
     fflush(stderr);
-    hot_sampler_log_and_reset(fps < 25.0f && logic_ms > 35.0f);
+#if RE3_VITA_ENABLE_HOT
+    hot_sampler_log_and_reset(fps < 22.0f);
+#endif
 
     g_perf_t0_us = now_us;
     g_perf_yields0 = hle_dbg_yields;
     g_perf_frames = g_perf_scenes = g_perf_tris = g_perf_culled = g_perf_prims = g_perf_batches = 0;
     g_perf_tex_up = g_perf_bg_up = g_perf_gpu_blits = g_perf_sw_tris = g_perf_xyz_draws = 0;
     g_perf_swap_us = g_perf_gl_us = g_perf_tex_us = g_perf_bg2d_us = g_perf_d3d_us = g_perf_d3d_sub_us = 0;
-#endif
 }
+#endif
+
+#if RE3_VITA_ENABLE_SNAP
+static inline uint8_t snap_u8(uint32_t va) {
+    return *(const uint8_t *)((uintptr_t)g_mem_base + (uintptr_t)va);
+}
+static inline uint16_t snap_u16(uint32_t va) {
+    uint16_t v; memcpy(&v, (const uint8_t *)((uintptr_t)g_mem_base + (uintptr_t)va), 2); return v;
+}
+static inline int16_t snap_s16(uint32_t va) {
+    int16_t v; memcpy(&v, (const uint8_t *)((uintptr_t)g_mem_base + (uintptr_t)va), 2); return v;
+}
+static inline uint32_t snap_u32(uint32_t va) {
+    uint32_t v; memcpy(&v, (const uint8_t *)((uintptr_t)g_mem_base + (uintptr_t)va), 4); return v;
+}
+static inline int32_t snap_s32(uint32_t va) {
+    int32_t v; memcpy(&v, (const uint8_t *)((uintptr_t)g_mem_base + (uintptr_t)va), 4); return v;
+}
+
+static void snap_tick(void) {
+    if (!g_mem_base) return;
+    static int s_prev_stage = -1;
+    static int s_prev_room = -1;
+    static uint8_t s_prev_mode = 0xFFu;
+    static uint64_t s_last_1s_us;
+
+    int stage = (int)snap_s16(0x00A61146u);
+    int room  = (int)snap_s16(0x00A61148u);
+    uint8_t mode = snap_u8(0x00A61A54u);
+    if (stage < 0 || stage >= 15 || room < 0 || room > 0xFF) return;
+
+    uint64_t now_us = sceKernelGetProcessTimeWide();
+    int room_changed = (stage != s_prev_stage || room != s_prev_room);
+    int room_ready   = (mode == 2u && s_prev_mode != 2u);
+    int in_watch     = (stage == 0 && (room == 0x0A || room == 0x10));
+    int periodic_1s  = in_watch && (s_last_1s_us == 0 || now_us - s_last_1s_us >= 1000000ull);
+
+    if (!room_changed && !room_ready && !periodic_1s) {
+        s_prev_mode = mode;
+        return;
+    }
+
+    const char *trig = room_changed ? "room_change"
+                     : room_ready   ? "room_ready"
+                                    : "1s";
+    int do_sync = (room_changed || room_ready);
+    s_prev_stage = stage;
+    s_prev_room  = room;
+    s_prev_mode  = mode;
+    if (periodic_1s || room_changed || room_ready) s_last_1s_us = now_us;
+
+    int cam       = (int)snap_s16(0x00A6114Au);
+    uint16_t prev = snap_u16(0x00A6114Cu);
+    uint16_t v1f  = snap_u16(0x00A61154u);
+    uint32_t gst  = snap_u32(0x00A5BA20u);
+    uint32_t stat = snap_u32(0x00A5BD70u);
+    uint32_t sys  = snap_u32(0x00A610FCu);
+    uint32_t scn0 = snap_u32(0x00A61170u);
+    uint32_t scn4 = snap_u32(0x00A61180u);
+    uint32_t k2   = snap_u32(0x00A611A0u);
+    unsigned b68  = (k2 >> 4) & 1u;
+    uint32_t cases = snap_u32(0x00A61728u);
+    uint32_t be   = snap_u32(0x00A5BD94u);
+    uint32_t rtn  = snap_u32(0x00A5BD98u);
+    int32_t px    = snap_s32(0x00A5BDC8u);
+    int32_t py    = snap_s32(0x00A5BDCCu);
+    int32_t pz    = snap_s32(0x00A5BDD0u);
+    uint32_t a0   = snap_u32(0x00A5BF64u);
+    uint32_t a1   = snap_u32(0x00A5BF68u);
+    uint32_t a2   = snap_u32(0x00A5BF6Cu);
+    uint32_t a3   = snap_u32(0x00A5BF70u);
+    uint32_t aend = snap_u32(0x00A5C00Cu);
+
+    uint32_t drift_n = g_esp_drift_hits;
+    const char *drift_site = g_esp_drift_last_site;
+    int32_t drift_delta = g_esp_drift_last_delta;
+
+    char case_buf[256];
+    int cpos = 0, cshown = 0;
+    case_buf[0] = '\0';
+    for (uint32_t i = 0; i < 8u && cshown < 4; i++) {
+        uint32_t base = 0x00A616C8u + i * 0x0Cu;
+        if (!snap_u8(base)) continue;
+        uint8_t it = snap_u8(base + 1u);
+        uint16_t crm = snap_u16(base + 4u);
+        int cx = (int)snap_s16(base + 6u);
+        int cy = (int)snap_s16(base + 8u);
+        int cz = (int)snap_s16(base + 10u);
+        int n = snprintf(case_buf + cpos, sizeof(case_buf) - (size_t)cpos,
+                         " case[%u]=(it=0x%02X,rm=0x%04X,xyz=%d,%d,%d)",
+                         i, it, crm, cx, cy, cz);
+        if (n > 0 && cpos + n < (int)sizeof(case_buf)) cpos += n;
+        cshown++;
+    }
+
+    uint32_t draws3d, tris_lin, tris_2d, cull3d, f3d, f2d;
+    int clip_v, cl, ct, cr, cb;
+    int lin_v, zf, zt, zw, af, cull;
+    uint8_t ar;
+    float zmin, zmax;
+
+    pthread_mutex_lock(&g_gl_mu);
+    draws3d = g_snap_draws3d; tris_lin = g_snap_tris_lin;
+    tris_2d = g_snap_tris_2d; cull3d = g_snap_cull3d;
+    f3d = g_snap_f3d; f2d = g_snap_f2d;
+    clip_v = g_snap_clip_valid;
+    cl = g_snap_clip_l; ct = g_snap_clip_t; cr = g_snap_clip_r; cb = g_snap_clip_b;
+    lin_v = g_snap_lin_valid;
+    zf = g_snap_lin_zfunc; zt = g_snap_lin_ztest; zw = g_snap_lin_zwrite;
+    af = g_snap_lin_afunc; ar = g_snap_lin_aref; cull = g_snap_lin_cull;
+    zmin = g_snap_lin_zmin; zmax = g_snap_lin_zmax;
+    g_snap_draws3d = g_snap_tris_lin = g_snap_tris_2d = g_snap_cull3d = 0;
+    g_snap_f3d = g_snap_f2d = 0;
+    g_snap_clip_valid = 0;
+    g_snap_lin_valid = 0;
+    pthread_mutex_unlock(&g_gl_mu);
+
+    char drift_buf[96];
+    if (drift_n > 0)
+        snprintf(drift_buf, sizeof drift_buf, "%u(%s:%d)", drift_n, drift_site ? drift_site : "?", (int)drift_delta);
+    else
+        snprintf(drift_buf, sizeof drift_buf, "0");
+
+    char clip_buf[64];
+    if (clip_v) snprintf(clip_buf, sizeof clip_buf, "%d,%d,%d,%d", cl, ct, cr, cb);
+    else        snprintf(clip_buf, sizeof clip_buf, "none");
+
+    char lin_buf[96];
+    if (lin_v)
+        snprintf(lin_buf, sizeof lin_buf, "(zf=%d zt=%d zw=%d af=%d ar=%u cull=%d z=%.3f..%.3f)",
+                 zf, zt, zw, af, (unsigned)ar, cull, zmin, zmax);
+    else
+        snprintf(lin_buf, sizeof lin_buf, "none");
+
+    char arena_buf[96];
+    arena_buf[0] = '\0';
+    if (room_changed || room_ready) {
+        hle_vm_stats_t vm_st;
+        hle_vm_get_stats(&vm_st);
+        snprintf(arena_buf, sizeof arena_buf,
+                 " arena_used=%u arena_free=%u ranges=%u",
+                 vm_st.used_bytes, vm_st.free_bytes, vm_st.range_count);
+    }
+
+    fprintf(stderr,
+            "[snap] trig=%s st=%d rm=0x%02X cam=%d prev=0x%04X v1F=0x%04X "
+            "mode=%u gstate=0x%08X stat=0x%08X sys=0x%08X "
+            "scn0=0x%08X scn4=0x%08X kill2=0x%08X b68=%u "
+            "cases=%u%s "
+            "be=0x%08X rtn=0x%08X xyz=(%d,%d,%d) "
+            "act=[%08X,%08X,%08X,%08X] act_end=%08X "
+            "esp_drift=%s "
+            "gpu=(draws=%u lin=%u 2d=%u cull=%u f3d=%u f2d=%u clip=%s) "
+            "lin=%s%s\n",
+            trig, stage, (unsigned)room, cam, (unsigned)prev, (unsigned)v1f,
+            (unsigned)mode, gst, stat, sys,
+            scn0, scn4, k2, b68,
+            (unsigned)cases, case_buf,
+            be, rtn, (int)px, (int)py, (int)pz,
+            a0, a1, a2, a3, aend,
+            drift_buf,
+            draws3d, tris_lin, tris_2d, cull3d, f3d, f2d, clip_buf,
+            lin_buf, arena_buf);
+    fflush(stderr);
+    if (do_sync) sceIoSync("ux0:", 0);
+}
+#endif
 
 /* ---- Frame presentation ---- */
 static void present_frame(int flip) {
@@ -2064,6 +2720,7 @@ static void present_frame(int flip) {
         /* If only a Z-buffer clear occurred (zero color clear and zero triangles),
          * keep the previous scene on screen instead of flashing the cleared black buffer! */
         if (!g_frame_has_color) {
+            if (g_fbo_ready) glBindFramebuffer(GL_FRAMEBUFFER, 0);
             g_frame_started = 0;
             g_frame_has_3d = 0;
             g_target_bg_drawn = 0;
@@ -2078,15 +2735,24 @@ static void present_frame(int flip) {
             return;
         }
         flush_batch();
+#if RE3_USE_OFFSCREEN_FBO
+        if (g_fbo_ready) present_fbo_to_screen();
+        else             draw_43_pillarbox_masks();
+#else
         draw_43_pillarbox_masks();
-#if RE3_VITA_ENABLE_LOG
+#endif
+#if RE3_VITA_ENABLE_PERF
         uint64_t ts = sceKernelGetProcessTimeWide();
 #endif
         hle_block_begin();
         vglSwapBuffers(GL_FALSE);
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
         g_perf_swap_us += sceKernelGetProcessTimeWide() - ts;
         g_perf_frames++;
+#endif
+        g_present_frame_seq++;
+#if RE3_VITA_ENABLE_SNAP
+        g_snap_f3d++;
 #endif
 
         g_frame_started = 0;
@@ -2095,13 +2761,14 @@ static void present_frame(int flip) {
         g_target_bg_drawn = 0;
         g_last_present_ms = hle_ticks_ms();
         g_last_3d_ms = g_last_present_ms;
+        g_last_presented_3d = 1;
         {
             const uint8_t *dpx = NULL; const uint32_t *dpal = NULL;
             int dw = 0, dh = 0, dp = 0, db = 0; unsigned ds = 0;
             if (hle_dd_frame(&dpx, &dw, &dh, &dp, &db, &dpal, &ds)) g_last_3d_dd_seq = ds;
             if (hle_gdi_window_frame(&dpx, &dw, &dh, &dp, &db, &ds)) g_last_3d_gdi_seq = ds;
         }
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
         g_frames_presented++;
         int do_log = !g_logged_flip;
         if (do_log) g_logged_flip = 1;
@@ -2109,7 +2776,8 @@ static void present_frame(int flip) {
         pthread_mutex_unlock(&g_gl_mu);
         hle_block_end();
         perf_tick();
-#if RE3_VITA_ENABLE_LOG
+        snap_tick();
+#if RE3_VITA_ENABLE_DIAG_LOG
         if (do_log) {
             fprintf(stderr, "[vita] first Flip presented (3D GPU path, viewport %d,%d %dx%d)\n",
                     g_vp_x, g_vp_y, g_vp_w, g_vp_h);
@@ -2187,36 +2855,43 @@ static void present_frame(int flip) {
     upload_bg_if_changed(px, w, h, pitch, bpp, pal, gen, seq);
 
     /* Clear full 960x544 display (black pillarboxes) and draw single 4:3 quad */
+    if (g_fbo_ready) glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, VITA_W, VITA_H);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    draw_bg_quad();
+    draw_bg_quad_screen();
 
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
     uint64_t ts = sceKernelGetProcessTimeWide();
 #endif
     hle_block_begin();
     vglSwapBuffers(GL_FALSE);
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_PERF
     g_perf_swap_us += sceKernelGetProcessTimeWide() - ts;
     g_perf_frames++;
+#endif
+    g_present_frame_seq++;
+#if RE3_VITA_ENABLE_SNAP
+    g_snap_f2d++;
 #endif
 
     g_frame_started = 0;
     g_frame_has_3d = 0;
     g_target_bg_drawn = 0;
+    g_last_presented_3d = 0;
 
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
     int do_log = (++g_frames_presented == 1 || (flip && !g_logged_flip));
     if (flip && !g_logged_flip) g_logged_flip = 1;
 #endif
     pthread_mutex_unlock(&g_gl_mu);
     hle_block_end();
     perf_tick();
+    snap_tick();
 
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
     if (do_log) {
         fprintf(stderr, "[vita] %s presented (2D %dx%d %dbpp -> viewport %d,%d %dx%d)\n",
                 flip ? "first Flip" : "first frame", w, h, bpp, g_vp_x, g_vp_y, g_vp_w, g_vp_h);
@@ -2235,6 +2910,368 @@ static void present_gdi(void) {
     present_frame(0);
 }
 
+/* ---- Translucent Cheat Menu Overlay ---- */
+static const uint8_t *cheat_glyph(unsigned char c) {
+    static const uint8_t g_space[5]  = {0x00,0x00,0x00,0x00,0x00};
+    static const uint8_t g_amp[5]    = {0x36,0x49,0x55,0x22,0x50};
+    static const uint8_t g_lparen[5] = {0x00,0x1C,0x22,0x41,0x00};
+    static const uint8_t g_rparen[5] = {0x00,0x41,0x22,0x1C,0x00};
+    static const uint8_t g_plus[5]   = {0x08,0x08,0x3E,0x08,0x08};
+    static const uint8_t g_minus[5]  = {0x08,0x08,0x08,0x08,0x08};
+    static const uint8_t g_slash[5]  = {0x20,0x10,0x08,0x04,0x02};
+    static const uint8_t g_colon[5]  = {0x00,0x36,0x36,0x00,0x00};
+    static const uint8_t g_lt[5]     = {0x08,0x14,0x22,0x41,0x00};
+    static const uint8_t g_gt[5]     = {0x41,0x22,0x14,0x08,0x00};
+    static const uint8_t g_quest[5]  = {0x02,0x01,0x51,0x09,0x06};
+    static const uint8_t g_lbr[5]    = {0x00,0x7F,0x41,0x41,0x00};
+    static const uint8_t g_rbr[5]    = {0x00,0x41,0x41,0x7F,0x00};
+    static const uint8_t g_dot[5]    = {0x00,0x60,0x60,0x00,0x00};
+    static const uint8_t g_pct[5]    = {0x23,0x13,0x08,0x64,0x62};
+    static const uint8_t g_digits[10][5] = {
+        {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00},
+        {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31},
+        {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39},
+        {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
+        {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E},
+    };
+    static const uint8_t g_alpha[26][5] = {
+        {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36},
+        {0x3E,0x41,0x41,0x41,0x22}, {0x7F,0x41,0x41,0x22,0x1C},
+        {0x7F,0x49,0x49,0x49,0x41}, {0x7F,0x09,0x09,0x09,0x01},
+        {0x3E,0x41,0x49,0x49,0x7A}, {0x7F,0x08,0x08,0x08,0x7F},
+        {0x00,0x41,0x7F,0x41,0x00}, {0x20,0x40,0x41,0x3F,0x01},
+        {0x7F,0x08,0x14,0x22,0x41}, {0x7F,0x40,0x40,0x40,0x40},
+        {0x7F,0x02,0x0C,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F},
+        {0x3E,0x41,0x41,0x41,0x3E}, {0x7F,0x09,0x09,0x09,0x06},
+        {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,0x09,0x19,0x29,0x46},
+        {0x46,0x49,0x49,0x49,0x31}, {0x01,0x01,0x7F,0x01,0x01},
+        {0x3F,0x40,0x40,0x40,0x3F}, {0x1F,0x20,0x40,0x20,0x1F},
+        {0x3F,0x40,0x38,0x40,0x3F}, {0x63,0x14,0x08,0x14,0x63},
+        {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43},
+    };
+    if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+    if (c >= '0' && c <= '9') return g_digits[c - '0'];
+    if (c >= 'A' && c <= 'Z') return g_alpha[c - 'A'];
+    switch (c) {
+    case '&': return g_amp;
+    case '(': return g_lparen;
+    case ')': return g_rparen;
+    case '+': return g_plus;
+    case '-': return g_minus;
+    case '/': return g_slash;
+    case ':': return g_colon;
+    case '<': return g_lt;
+    case '>': return g_gt;
+    case '?': return g_quest;
+    case '[': return g_lbr;
+    case ']': return g_rbr;
+    case '.': return g_dot;
+    case '%': return g_pct;
+    default:  return g_space;
+    }
+}
+
+static void ov_flush(void) {
+    if (g_vtx_count <= 0) return;
+    glVertexPointer(4, GL_FLOAT, sizeof(vita_vtx_t), &g_vtx[0].x);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(vita_vtx_t), &g_vtx[0].r);
+    glDrawArrays(GL_TRIANGLES, 0, g_vtx_count);
+    g_vtx_count = 0;
+}
+
+static void ov_rect(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (g_vtx_count + 6 > MAX_BATCH_VERTS) ov_flush();
+    float x0 = (2.0f * x / (float)VITA_W) - 1.0f;
+    float x1 = (2.0f * (x + w) / (float)VITA_W) - 1.0f;
+    float y0 = 1.0f - (2.0f * y / (float)VITA_H);
+    float y1 = 1.0f - (2.0f * (y + h) / (float)VITA_H);
+    vita_vtx_t *v = &g_vtx[g_vtx_count];
+    v[0] = (vita_vtx_t){ x0, y0, 0.0f, 1.0f, 0.0f, 0.0f, r, g, b, a, 0 };
+    v[1] = (vita_vtx_t){ x1, y0, 0.0f, 1.0f, 0.0f, 0.0f, r, g, b, a, 0 };
+    v[2] = (vita_vtx_t){ x0, y1, 0.0f, 1.0f, 0.0f, 0.0f, r, g, b, a, 0 };
+    v[3] = (vita_vtx_t){ x1, y0, 0.0f, 1.0f, 0.0f, 0.0f, r, g, b, a, 0 };
+    v[4] = (vita_vtx_t){ x1, y1, 0.0f, 1.0f, 0.0f, 0.0f, r, g, b, a, 0 };
+    v[5] = (vita_vtx_t){ x0, y1, 0.0f, 1.0f, 0.0f, 0.0f, r, g, b, a, 0 };
+    g_vtx_count += 6;
+}
+
+static void ov_text(float x, float y, float s, const char *str,
+                    uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    for (; *str; str++, x += 6.0f * s) {
+        const uint8_t *glyph = cheat_glyph((unsigned char)*str);
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = glyph[col];
+            if (!bits) continue;
+            for (int row = 0; row < 7; row++) {
+                if (bits & (1u << row)) {
+                    ov_rect(x + (float)col * s, y + (float)row * s, s, s, r, g, b, a);
+                }
+            }
+        }
+    }
+}
+
+int vita_present_can_pause_cheat(void) {
+    return g_inited != 0 && !g_frame_has_3d;
+}
+
+void vita_present_cheat_prepare(void) {
+    if (!gl_ready() || g_last_presented_3d) return;
+    pthread_mutex_lock(&g_gl_mu);
+    const uint8_t *px = NULL;
+    const uint32_t *pal = NULL;
+    int w = 0, h = 0, pitch = 0, bpp = 0;
+    unsigned seq = 0;
+    uint32_t gen = 0;
+    if (g_deferred_bg_dst && g_deferred_bg_dst == g_primary_surf && g_deferred_bg_src && g_deferred_bg_src->px) {
+        surf_t *s = g_deferred_bg_src;
+        px = s->px; w = s->w; h = s->h; pitch = s->pitch; bpp = s->bpp; gen = s->gen; seq = 0;
+    } else if (hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq)) {
+        gen = g_primary_surf ? g_primary_surf->gen : seq;
+    } else if (hle_gdi_window_frame(&px, &w, &h, &pitch, &bpp, &seq)) {
+        gen = seq;
+    }
+    if (px && w > 0 && h > 0) {
+        upload_bg_if_changed(px, w, h, pitch, bpp, pal, gen, seq);
+    }
+    pthread_mutex_unlock(&g_gl_mu);
+}
+
+void vita_present_cheat_frame(int cursor, const int *enabled, int count) {
+    if (!gl_ready()) return;
+    pthread_mutex_lock(&g_gl_mu);
+
+#if RE3_USE_OFFSCREEN_FBO
+    if (g_fbo_ready && g_last_presented_3d) {
+        present_fbo_to_screen();
+    } else
+#endif
+    if (g_bg_tex_w[g_bg_ring] > 0 && g_bg_tex_h[g_bg_ring] > 0) {
+        if (g_fbo_ready) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, VITA_W, VITA_H);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        draw_bg_quad_screen();
+    } else {
+        if (g_fbo_ready) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, VITA_W, VITA_H);
+        glClearColor(0.05f, 0.05f, 0.07f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+    gl_cache_invalidate();
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, VITA_W, VITA_H);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendEquation(GL_FUNC_ADD);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+
+    g_vtx_count = 0;
+
+    /* Translucent full-screen dim + centered modal panel */
+    const float px = 140.0f, py = 66.0f, pw = 680.0f, ph = 412.0f;
+    ov_rect(0.0f, 0.0f, (float)VITA_W, (float)VITA_H, 0, 0, 0, 125);
+    ov_rect(px, py, pw, ph, 12, 16, 24, 212);
+    /* Red border (2 px) */
+    ov_rect(px, py, pw, 2.0f, 195, 42, 42, 235);
+    ov_rect(px, py + ph - 2.0f, pw, 2.0f, 195, 42, 42, 235);
+    ov_rect(px, py, 2.0f, ph, 195, 42, 42, 235);
+    ov_rect(px + pw - 2.0f, py, 2.0f, ph, 195, 42, 42, 235);
+
+    ov_text(px + 28.0f, py + 22.0f, 3.0f, "CHEAT MENU  [PAUSED]", 245, 225, 225, 255);
+    ov_rect(px + 20.0f, py + 58.0f, pw - 40.0f, 2.0f, 120, 40, 45, 210);
+
+    for (int i = 0; i < count; i++) {
+        float ry = py + 76.0f + (float)i * 44.0f;
+        int sel = (i == cursor);
+        int on = enabled ? enabled[i] : 0;
+        if (sel) {
+            ov_rect(px + 20.0f, ry - 6.0f, pw - 40.0f, 34.0f, 175, 38, 42, 145);
+            ov_text(px + 30.0f, ry + 4.0f, 2.0f, ">", 255, 235, 120, 255);
+        }
+        char row_txt[64];
+        snprintf(row_txt, sizeof row_txt, "%d. %s", i + 1, re3_cheat_label(i));
+        ov_text(px + 54.0f, ry + 4.0f, 2.0f, row_txt,
+                sel ? 255 : 220, sel ? 255 : 220, sel ? 255 : 228, 255);
+
+        if (on) {
+            ov_rect(px + pw - 104.0f, ry - 2.0f, 74.0f, 26.0f, 35, 130, 60, 210);
+            ov_text(px + pw - 90.0f, ry + 4.0f, 2.0f, "[ON]", 165, 255, 180, 255);
+        } else {
+            ov_rect(px + pw - 104.0f, ry - 2.0f, 74.0f, 26.0f, 52, 56, 68, 195);
+            ov_text(px + pw - 96.0f, ry + 4.0f, 2.0f, "[OFF]", 175, 180, 192, 255);
+        }
+    }
+
+    ov_rect(px + 20.0f, py + ph - 58.0f, pw - 40.0f, 2.0f, 90, 96, 115, 190);
+    ov_text(px + 34.0f, py + ph - 40.0f, 2.0f,
+            "UP/DOWN: MOVE   X: ON/OFF   SELECT+R: RESUME", 205, 210, 222, 255);
+
+    ov_flush();
+
+    glDisable(GL_BLEND);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glColor4ub(255, 255, 255, 255);
+    gl_cache_invalidate();
+
+    vglSwapBuffers(GL_FALSE);
+    pthread_mutex_unlock(&g_gl_mu);
+}
+
+void vita_present_game_menu_frame(int cursor, int aspect_mode, int can_reset,
+                                  const char *reset_reason, int confirm_mode, int confirm_yes) {
+    if (!gl_ready()) return;
+    pthread_mutex_lock(&g_gl_mu);
+
+#if RE3_USE_OFFSCREEN_FBO
+    if (g_fbo_ready && g_last_presented_3d) {
+        present_fbo_to_screen();
+    } else
+#endif
+    if (g_bg_tex_w[g_bg_ring] > 0 && g_bg_tex_h[g_bg_ring] > 0) {
+        if (g_fbo_ready) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, VITA_W, VITA_H);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        draw_bg_quad_screen();
+    } else {
+        if (g_fbo_ready) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, VITA_W, VITA_H);
+        glClearColor(0.05f, 0.05f, 0.07f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+    gl_cache_invalidate();
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, VITA_W, VITA_H);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendEquation(GL_FUNC_ADD);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+
+    g_vtx_count = 0;
+
+    /* Translucent full-screen dim + centered modal panel */
+    const float px = 140.0f, py = 76.0f, pw = 680.0f, ph = 392.0f;
+    ov_rect(0.0f, 0.0f, (float)VITA_W, (float)VITA_H, 0, 0, 0, 125);
+    ov_rect(px, py, pw, ph, 12, 16, 24, 212);
+    /* Red border (2 px) */
+    ov_rect(px, py, pw, 2.0f, 195, 42, 42, 235);
+    ov_rect(px, py + ph - 2.0f, pw, 2.0f, 195, 42, 42, 235);
+    ov_rect(px, py, 2.0f, ph, 195, 42, 42, 235);
+    ov_rect(px + pw - 2.0f, py, 2.0f, ph, 195, 42, 42, 235);
+
+    ov_text(px + 28.0f, py + 22.0f, 3.0f, "GAME MENU  [PAUSED]", 245, 225, 225, 255);
+    ov_rect(px + 20.0f, py + 58.0f, pw - 40.0f, 2.0f, 120, 40, 45, 210);
+
+    if (confirm_mode) {
+        ov_text(px + 132.0f, py + 114.0f, 3.0f, "RETURN TO TITLE SCREEN?", 255, 235, 195, 255);
+        ov_text(px + 166.0f, py + 158.0f, 2.0f, "UNSAVED PROGRESS WILL BE LOST", 220, 165, 165, 255);
+
+        /* Side-by-side [  NO  ] / [  YES  ] buttons */
+        float bx_no = px + 146.0f, bx_yes = px + 382.0f, by = py + 224.0f, bw = 152.0f, bh = 50.0f;
+        if (!confirm_yes) {
+            ov_rect(bx_no, by, bw, bh, 175, 38, 42, 210);
+            ov_rect(bx_no, by, bw, 2.0f, 255, 235, 120, 255);
+            ov_rect(bx_no, by + bh - 2.0f, bw, 2.0f, 255, 235, 120, 255);
+            ov_rect(bx_no, by, 2.0f, bh, 255, 235, 120, 255);
+            ov_rect(bx_no + bw - 2.0f, by, 2.0f, bh, 255, 235, 120, 255);
+            ov_text(bx_no + 28.0f, by + 18.0f, 2.0f, "[  NO  ]", 255, 255, 255, 255);
+        } else {
+            ov_rect(bx_no, by, bw, bh, 52, 56, 68, 195);
+            ov_text(bx_no + 28.0f, by + 18.0f, 2.0f, "[  NO  ]", 175, 180, 192, 255);
+        }
+
+        if (confirm_yes) {
+            ov_rect(bx_yes, by, bw, bh, 175, 38, 42, 210);
+            ov_rect(bx_yes, by, bw, 2.0f, 255, 235, 120, 255);
+            ov_rect(bx_yes, by + bh - 2.0f, bw, 2.0f, 255, 235, 120, 255);
+            ov_rect(bx_yes, by, 2.0f, bh, 255, 235, 120, 255);
+            ov_rect(bx_yes + bw - 2.0f, by, 2.0f, bh, 255, 235, 120, 255);
+            ov_text(bx_yes + 22.0f, by + 18.0f, 2.0f, "[  YES  ]", 255, 255, 255, 255);
+        } else {
+            ov_rect(bx_yes, by, bw, bh, 52, 56, 68, 195);
+            ov_text(bx_yes + 22.0f, by + 18.0f, 2.0f, "[  YES  ]", 175, 180, 192, 255);
+        }
+
+        ov_rect(px + 20.0f, py + ph - 58.0f, pw - 40.0f, 2.0f, 90, 96, 115, 190);
+        ov_text(px + 82.0f, py + ph - 40.0f, 2.0f,
+                "LEFT/RIGHT: SELECT   X: CONFIRM   O: CANCEL", 205, 210, 222, 255);
+    } else {
+        static const char *const k_rows[4] = {
+            "1. RESUME GAME",
+            "2. RETURN TO TITLE",
+            "3. ASPECT RATIO",
+            "4. CHEAT MENU",
+        };
+        const char *aspect_txt = (aspect_mode == 1) ? "[16:9]"
+                               : (aspect_mode == 2) ? "[ZOOM]" : "[4:3]";
+
+        for (int i = 0; i < 4; i++) {
+            float ry = py + 86.0f + (float)i * 58.0f;
+            int sel = (i == cursor);
+            int locked = (i == 1 && !can_reset);
+            if (sel) {
+                ov_rect(px + 20.0f, ry - 10.0f, pw - 40.0f, 42.0f,
+                        locked ? 86 : 175, locked ? 42 : 38, locked ? 46 : 42, 145);
+                ov_text(px + 30.0f, ry + 4.0f, 2.0f, ">", 255, 235, 120, 255);
+            }
+            if (locked) {
+                ov_text(px + 54.0f, ry + 4.0f, 2.0f, k_rows[i], 145, 148, 158, 255);
+                if (reset_reason && reset_reason[0]) {
+                    ov_text(px + 292.0f, ry + 6.0f, 1.5f, reset_reason, 235, 165, 120, 255);
+                }
+                ov_rect(px + pw - 134.0f, ry - 2.0f, 108.0f, 26.0f, 64, 46, 50, 200);
+                ov_text(px + pw - 128.0f, ry + 4.0f, 2.0f, "[LOCKED]", 210, 150, 150, 255);
+            } else {
+                ov_text(px + 54.0f, ry + 4.0f, 2.0f, k_rows[i],
+                        sel ? 255 : 220, sel ? 255 : 220, sel ? 255 : 228, 255);
+            }
+
+            if (i == 2) {
+                ov_rect(px + pw - 122.0f, ry - 2.0f, 96.0f, 26.0f, 42, 72, 118, 210);
+                ov_text(px + pw - 110.0f, ry + 4.0f, 2.0f, aspect_txt, 190, 225, 255, 255);
+            } else if (i == 3) {
+                ov_rect(px + pw - 122.0f, ry - 2.0f, 96.0f, 26.0f, 52, 56, 68, 195);
+                ov_text(px + pw - 110.0f, ry + 4.0f, 2.0f, "[OPEN]", 205, 210, 222, 255);
+            }
+        }
+
+        ov_rect(px + 20.0f, py + ph - 58.0f, pw - 40.0f, 2.0f, 90, 96, 115, 190);
+        ov_text(px + 82.0f, py + ph - 40.0f, 2.0f,
+                "UP/DOWN: MOVE   X: SELECT   O/START: RESUME", 205, 210, 222, 255);
+    }
+
+    ov_flush();
+
+    glDisable(GL_BLEND);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glColor4ub(255, 255, 255, 255);
+    gl_cache_invalidate();
+
+    vglSwapBuffers(GL_FALSE);
+    pthread_mutex_unlock(&g_gl_mu);
+}
+
 static void pump_hook(void) {
     static uint64_t last_pump_us;
     uint64_t now_us = sceKernelGetProcessTimeWide();
@@ -2247,6 +3284,18 @@ static void pump_hook(void) {
 int vita_present_open(void) {
     if (g_inited) return 0;
 
+#if RE3_USE_OFFSCREEN_FBO
+    log_boot("[vita] before vglInitExtended(2MB, 960, 544, 16MB, NONE)\n");
+
+    /* Keep default uncached GPU pools (no vglUseCachedMem, which thrashes L2),
+     * give vitaGL a 2 MB circular vertex pool (eliminates per-draw heap alloc/GC),
+     * disable swapchain MSAA in favor of offscreen 1280x960 (or 1024x768) FBO
+     * supersampling downscaled via GL_LINEAR, and pin GC thread to Core 2. */
+    vglSetupRuntimeShaderCompiler(SHARK_OPT_UNSAFE, GL_TRUE, GL_TRUE, GL_TRUE);
+    vglSetupGarbageCollector(0x10000100, SCE_KERNEL_CPU_MASK_USER_2);
+    vglWaitVblankStart(GL_TRUE);
+    (void)vglInitExtended(2 * 1024 * 1024, VITA_W, VITA_H, 16 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
+#else
     log_boot("[vita] before vglInitExtended(2MB, 960, 544, 16MB, MSAA_4X)\n");
 
     /* Keep default uncached GPU pools (no vglUseCachedMem, which thrashes L2),
@@ -2256,6 +3305,7 @@ int vita_present_open(void) {
     vglSetupGarbageCollector(0x10000100, SCE_KERNEL_CPU_MASK_USER_2);
     vglWaitVblankStart(GL_TRUE);
     (void)vglInitExtended(2 * 1024 * 1024, VITA_W, VITA_H, 16 * 1024 * 1024, SCE_GXM_MULTISAMPLE_4X);
+#endif
 
     log_boot("[vita] after vglInitExtended\n");
 
@@ -2263,6 +3313,9 @@ int vita_present_open(void) {
     eglSwapInterval(EGL_NO_DISPLAY, 2);
 
     update_viewport();
+#if RE3_USE_OFFSCREEN_FBO
+    init_offscreen_fbo();
+#endif
 
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
@@ -2293,8 +3346,7 @@ int vita_present_open(void) {
 
     g_inited = 1;
 
-#if RE3_VITA_ENABLE_LOG
-    /* Start lightweight 500 Hz hot-function sampler for slow 3D frames */
+#if RE3_VITA_ENABLE_HOT
     {
         pthread_t st;
         if (pthread_create(&st, NULL, hot_sampler_thread, NULL) == 0)
@@ -2314,9 +3366,14 @@ int vita_present_open(void) {
     hle_gdi_window_hook = present_gdi;
     hle_set_pump_hook(pump_hook);
 
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
+#if RE3_USE_OFFSCREEN_FBO
+    fprintf(stderr, "[vita] incremental vitaGL 2D+3D pipeline ready (4:3 viewport %d,%d %dx%d, offscreen %dx%d fbo=%d ds=%d, 30fps cap)\n",
+            g_vp_x, g_vp_y, g_vp_w, g_vp_h, g_fbo_w, g_fbo_h, g_fbo_ready, g_ds_prog != 0);
+#else
     fprintf(stderr, "[vita] incremental vitaGL 2D+3D pipeline ready (4:3 viewport %d,%d %dx%d, 4x MSAA, 30fps cap)\n",
             g_vp_x, g_vp_y, g_vp_w, g_vp_h);
+#endif
     fflush(stderr);
     sceIoSync("ux0:", 0);
 #endif

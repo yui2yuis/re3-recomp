@@ -1,5 +1,5 @@
 diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
-index 6ca0a2b..86002ae 100644
+index 6ca0a2b..ce6ea1f 100644
 --- a/runtime/recomp32/recomp_types.h
 +++ b/runtime/recomp32/recomp_types.h
 @@ -148,7 +148,12 @@ extern const uint32_t recomp_dispatch_count;
@@ -97,8 +97,22 @@ index 6ca0a2b..86002ae 100644
  static inline float    sse_f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
  static inline uint32_t sse_u32(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
  static inline double   sse_f64(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+@@ -1516,7 +1533,12 @@ static __attribute__((noinline, cold, unused)) void recomp_itail_miss(uint32_t v
+  * useful for pinning a crash to a function without perturbing codegen. */
+ extern RECOMP_HOSTDATA uint32_t g_cur_func;
+ 
+-#ifdef RECOMP_TRACE
++#ifdef RECOMP_CALL_RING
++#define RECOMP_CALL_RING_SIZE 16u
++extern RECOMP_HOSTDATA uint32_t g_call_ring[RECOMP_CALL_RING_SIZE];
++extern RECOMP_HOSTDATA uint32_t g_call_ring_idx;
++#define RECOMP_ENTER(va) (g_cur_func = (va), g_call_ring[g_call_ring_idx++ & (RECOMP_CALL_RING_SIZE - 1u)] = (va), RECOMP_FLAGS_IN())
++#elif defined(RECOMP_TRACE)
+ #define RECOMP_ENTER_SIZE 1024
+ extern RECOMP_HOSTDATA uint32_t g_enter_trace[RECOMP_ENTER_SIZE];
+ extern RECOMP_HOSTDATA uint32_t g_enter_idx;
 diff --git a/runtime/win32hle/d3d.c b/runtime/win32hle/d3d.c
-index 57c65bb..506f34b 100644
+index 57c65bb..d3d4657 100644
 --- a/runtime/win32hle/d3d.c
 +++ b/runtime/win32hle/d3d.c
 @@ -16,6 +16,9 @@
@@ -279,13 +293,16 @@ index 57c65bb..506f34b 100644
  }
  /* One vertex of any FVF to screen space. 0 if it is behind the eye. */
  static int vertex(d3ddev_t *d, const float *mvp, uint32_t fvf, const uint8_t *p, rvert_t *o) {
-@@ -653,51 +696,93 @@ static int vertex(d3ddev_t *d, const float *mvp, uint32_t fvf, const uint8_t *p,
+@@ -653,51 +696,104 @@ static int vertex(d3ddev_t *d, const float *mvp, uint32_t fvf, const uint8_t *p,
   * strip, 6 a fan. */
  static void draw(d3ddev_t *d, uint32_t type, uint32_t fvf, const uint8_t *verts, uint32_t nverts,
                   const uint16_t *idx, uint32_t nidx) {
 -    rstate_t st;
 -    state_of(d, &st);
 -    if (!st.target || !verts) return;
++#if defined(__vita__) && defined(RE3_VITA_ENABLE_PERF) && RE3_VITA_ENABLE_PERF
++    uint64_t draw_t0 = sceKernelGetProcessTimeWide();
++#endif
 +    if (d->state_dirty || !d->cached_st.target) {
 +        state_of(d, &d->cached_st);
 +        d->state_dirty = 0;
@@ -305,7 +322,11 @@ index 57c65bb..506f34b 100644
 +            d->tris += (uint32_t)handled;
 +#ifdef __vita__
 +            if (hle_d3d_gpu->record_draw)
++#if defined(RE3_VITA_ENABLE_PERF) && RE3_VITA_ENABLE_PERF
++                hle_d3d_gpu->record_draw(sceKernelGetProcessTimeWide() - draw_t0, 0);
++#else
 +                hle_d3d_gpu->record_draw(0, 0);
++#endif
 +#endif
 +            return;
 +        }
@@ -354,7 +375,11 @@ index 57c65bb..506f34b 100644
 -    if (!hle_d3d_gpu) hle_dd_mark(st.target);
 +#ifdef __vita__
 +    if (hle_d3d_gpu && hle_d3d_gpu->record_draw)
++#if defined(RE3_VITA_ENABLE_PERF) && RE3_VITA_ENABLE_PERF
++        hle_d3d_gpu->record_draw(sceKernelGetProcessTimeWide() - draw_t0, is_xyz);
++#else
 +        hle_d3d_gpu->record_draw(0, is_xyz);
++#endif
 +#endif
 +    if (!hle_d3d_gpu) hle_dd_mark(st->target);
  }
@@ -1196,6 +1221,156 @@ index f7cf126..cf87e8f 100644
 +void hle_dd_mark_rect(surf_t *s, int x0, int y0, int x1, int y1);
  
  #endif
+diff --git a/runtime/win32hle/dsound.c b/runtime/win32hle/dsound.c
+index 2756cb5..c6d3afc 100644
+--- a/runtime/win32hle/dsound.c
++++ b/runtime/win32hle/dsound.c
+@@ -37,8 +37,12 @@
+ #define OUT_RATE 44100
+ 
+ typedef struct {
+-    uint8_t *data;              /* the samples, guest-visible */
++    uint8_t *data;              /* the samples, native host heap */
+     int *data_refs;             /* shared with duplicates */
++    uint8_t *lock_stage;        /* temporary guest staging block (hle_heap_alloc) during Lock..Unlock */
++    uint32_t lock_off;
++    uint32_t lock_n1, lock_n2;
++    uint32_t lock_p1_va, lock_p2_va;
+     uint32_t bytes, flags;
+     int channels, bits, rate, block;
+     int playing, looping, primary;
+@@ -355,7 +359,8 @@ static uint32_t buf_release(uint32_t self) {
+         g_buf[SLOT(self)] = NULL;
+         pthread_mutex_unlock(&g_mix);
+         if (b) {
+-            if (--*b->data_refs == 0) { hle_free(b->data); free(b->data_refs); }
++            if (b->lock_stage) { hle_free(b->lock_stage); b->lock_stage = NULL; }
++            if (--*b->data_refs == 0) { free(b->data); free(b->data_refs); }
+             free(b);
+         }
+         hle_com_free(self);
+@@ -414,14 +419,76 @@ static void b_Lock(void) {                               /* (this, offset, bytes
+         pthread_mutex_unlock(&g_mix);
+     }
+     if (off >= b->bytes || n > b->bytes) RET(DSERR_INVALIDPARAM, 8);
++    if (n == 0u) {
++        if (A32(3)) MEM32(A32(3)) = 0;
++        if (A32(4)) MEM32(A32(4)) = 0;
++        if (A32(5)) MEM32(A32(5)) = 0;
++        if (A32(6)) MEM32(A32(6)) = 0;
++        RET(DS_OK, 8);
++    }
+     uint32_t n1 = off + n <= b->bytes ? n : b->bytes - off;
+-    if (A32(3)) MEM32(A32(3)) = hle_va(b->data + off);
++    uint32_t n2 = n - n1;
++    uint8_t *old_stage = NULL;
++    pthread_mutex_lock(&g_mix);
++    if (b->lock_stage) {
++        old_stage = b->lock_stage;
++        b->lock_stage = NULL;
++        b->lock_n1 = b->lock_n2 = 0;
++        b->lock_p1_va = b->lock_p2_va = 0;
++    }
++    pthread_mutex_unlock(&g_mix);
++    if (old_stage) hle_free(old_stage);
++
++    uint8_t *stage = (uint8_t *)hle_heap_alloc(n, 0);
++    if (!stage) {
++        fprintf(stderr, "[dsound] b_Lock guest stage alloc(%u) failed (OOM)\n", n);
++        fflush(stderr);
++        RET(0x8007000Eu, 8);
++    }
++    pthread_mutex_lock(&g_mix);
++    if (n1) memcpy(stage, b->data + off, n1);
++    if (n2) memcpy(stage + n1, b->data, n2);
++    b->lock_stage = stage;
++    b->lock_off   = off;
++    b->lock_n1    = n1;
++    b->lock_n2    = n2;
++    b->lock_p1_va = hle_va(stage);
++    b->lock_p2_va = n2 ? hle_va(stage + n1) : 0u;
++    uint32_t p1_va = b->lock_p1_va;
++    uint32_t p2_va = b->lock_p2_va;
++    pthread_mutex_unlock(&g_mix);
++    if (A32(3)) MEM32(A32(3)) = p1_va;
+     if (A32(4)) MEM32(A32(4)) = n1;
+-    if (A32(5)) MEM32(A32(5)) = n1 < n ? hle_va(b->data) : 0;
+-    if (A32(6)) MEM32(A32(6)) = n - n1;
++    if (A32(5)) MEM32(A32(5)) = p2_va;
++    if (A32(6)) MEM32(A32(6)) = n2;
+     RET(DS_OK, 8);
+ }
+-static void b_Unlock(void) { RET(DS_OK, 5); }            /* (this, p1, n1, p2, n2): the memory is the buffer */
++static void b_Unlock(void) {                             /* (this, p1, n1, p2, n2) */
++    dsbuf *b = buf_of(A32(0));
++    if (!b) RET(DSERR_INVALIDPARAM, 5);
++    uint32_t wp1 = A32(1), wn1 = A32(2), wp2 = A32(3), wn2 = A32(4);
++    uint8_t *stage = NULL;
++    pthread_mutex_lock(&g_mix);
++    if (b->lock_stage) {
++        if (wp1 == b->lock_p1_va && wn1 > 0u) {
++            uint32_t c1 = wn1 > b->lock_n1 ? b->lock_n1 : wn1;
++            if (b->lock_off + c1 > b->bytes) c1 = b->bytes - b->lock_off;
++            if (c1) memcpy(b->data + b->lock_off, b->lock_stage, c1);
++        }
++        if (b->lock_n2 && wp2 == b->lock_p2_va && wn2 > 0u) {
++            uint32_t c2 = wn2 > b->lock_n2 ? b->lock_n2 : wn2;
++            if (c2 > b->bytes) c2 = b->bytes;
++            if (c2) memcpy(b->data, b->lock_stage + b->lock_n1, c2);
++        }
++        stage = b->lock_stage;
++        b->lock_stage = NULL;
++        b->lock_n1 = b->lock_n2 = 0;
++        b->lock_p1_va = b->lock_p2_va = 0;
++    }
++    pthread_mutex_unlock(&g_mix);
++    if (stage) hle_free(stage);
++    RET(DS_OK, 5);
++}
+ static void b_Play(void) {                               /* (this, reserved, priority, flags) */
+     dsbuf *b = buf_of(A32(0));
+     if (!b) RET(DSERR_INVALIDPARAM, 4);
+@@ -672,13 +739,19 @@ static void d_CreateSoundBuffer(void) {                  /* (this, &DSBUFFERDESC
+     }
+     if (b->primary) bytes = 4096 * 4;
+     b->bytes = bytes;
+-    b->data = (uint8_t *)hle_alloc(bytes ? bytes : 4);
++    b->data = (uint8_t *)calloc(1, bytes ? bytes : 4);
++    if (!b->data) {
++        fprintf(stderr, "[dsound] host calloc(%u) failed (OOM)\n", bytes ? bytes : 4);
++        fflush(stderr);
++        free(b);
++        RET(0x8007000Eu, 4); /* DSERR_OUTOFMEMORY */
++    }
+     if (b->bits == 8) memset(b->data, 128, bytes);
+     b->data_refs = (int *)malloc(sizeof(int));
+     *b->data_refs = 1;
+     gains(b);
+     uint32_t o = new_buffer(b);
+-    if (!o) { hle_free(b->data); free(b->data_refs); free(b); RET(DSERR_INVALIDPARAM, 4); }
++    if (!o) { free(b->data); free(b->data_refs); free(b); RET(DSERR_INVALIDPARAM, 4); }
+     MEM32(out) = o;
+     RET(DS_OK, 4);
+ }
+@@ -703,8 +776,18 @@ static void d_DuplicateSoundBuffer(void) {               /* (this, original, &ou
+     *b = *src;
+     (*b->data_refs)++;
+     pthread_mutex_unlock(&g_mix);
++    b->lock_stage = NULL;
++    b->lock_off = 0;
++    b->lock_n1 = b->lock_n2 = 0;
++    b->lock_p1_va = b->lock_p2_va = 0;
+     b->playing = 0, b->pos = 0;
+     uint32_t o = new_buffer(b);
++    if (!o) {
++        pthread_mutex_lock(&g_mix);
++        (*b->data_refs)--;
++        pthread_mutex_unlock(&g_mix);
++        free(b);
++    }
+     MEM32(A32(2)) = o;
+     RET(o ? DS_OK : DSERR_INVALIDPARAM, 3);
+ }
 diff --git a/runtime/win32hle/gdidc.c b/runtime/win32hle/gdidc.c
 index db87df8..84bc8a0 100644
 --- a/runtime/win32hle/gdidc.c
@@ -1380,7 +1555,7 @@ index db87df8..84bc8a0 100644
          int py = dy + j; if (py < 0 || py >= dst->h) continue;
          int sj = sy + (sh == h ? j : j * sh / h); if (sj < 0 || sj >= src->h) continue;
 diff --git a/runtime/win32hle/guest_mem.c b/runtime/win32hle/guest_mem.c
-index fb5e250..8a18fb2 100644
+index fb5e250..19be451 100644
 --- a/runtime/win32hle/guest_mem.c
 +++ b/runtime/win32hle/guest_mem.c
 @@ -20,7 +20,11 @@
@@ -1395,7 +1570,14 @@ index fb5e250..8a18fb2 100644
  #include "win32hle.h"
  
  #ifndef MAP_FIXED_NOREPLACE
-@@ -139,12 +143,34 @@ void *hle_heap_realloc(void *u, uint32_t n, int zero) {
+@@ -136,15 +140,41 @@ void *hle_heap_realloc(void *u, uint32_t n, int zero) {
+     return p + HDR;
+ }
+ 
++void hle_vm_get_stats(hle_vm_stats_t *out) {
++    if (out) memset(out, 0, sizeof *out);
++}
++
  #else
  /* =============================================================== based */
  
@@ -1430,7 +1612,7 @@ index fb5e250..8a18fb2 100644
  
  static pthread_mutex_t g_mem_lock = PTHREAD_MUTEX_INITIALIZER;
  static struct { uint64_t lo, hi; } g_rng[MAX_RANGES];   /* reserved, sorted by lo */
-@@ -157,6 +183,26 @@ uint32_t hle_va_bad(const void *p) {
+@@ -157,6 +187,26 @@ uint32_t hle_va_bad(const void *p) {
  }
  
  static void mem_init_once(void) {
@@ -1457,7 +1639,7 @@ index fb5e250..8a18fb2 100644
      g_host_page = (size_t)getpagesize();
      /* Nothing is accessible until reserved, page zero included: a guest NULL
       * (or a VA nobody handed out) faults, as it would on Windows. */
-@@ -177,18 +223,25 @@ static void mem_init_once(void) {
+@@ -177,18 +227,25 @@ static void mem_init_once(void) {
      if (p == MAP_FAILED) hle_fatal("cannot reserve the guest's 4 GB");
  #endif
      g_mem_base = (ptrdiff_t)p;
@@ -1484,8 +1666,40 @@ index fb5e250..8a18fb2 100644
  }
  
  static int overlaps(uint64_t lo, uint64_t hi) {
-@@ -230,10 +283,17 @@ static uint32_t vm_reserve_locked(uint32_t va, uint32_t size) {
-         lo = find_gap((uint32_t)n);
+@@ -220,20 +277,47 @@ static uint32_t find_gap(uint32_t size) {
+     return 0;
+ }
+ 
+-static uint32_t vm_reserve_locked(uint32_t va, uint32_t size) {
++/* Top-down fit below ANY_HI, past the shim range (for large heap blocks). */
++static uint32_t find_gap_top(uint32_t size) {
++    if (ANY_HI < ANY_LO || (uint64_t)size > ANY_HI - ANY_LO) return 0;
++    for (int i = g_nrng; i >= 0; i--) {
++        uint64_t win_lo = i > 0 ? g_rng[i - 1].hi : ANY_LO;
++        uint64_t win_hi = i < g_nrng ? g_rng[i].lo : ANY_HI;
++        if (win_lo < ANY_LO) win_lo = ANY_LO;
++        if (win_hi > ANY_HI) win_hi = ANY_HI;
++        if (win_hi <= win_lo || win_hi - win_lo < size) continue;
++        uint64_t at = win_hi - size;
++        if (at < SHIM_HI && at + size > SHIM_LO) {
++            if (SHIM_LO < size) continue;
++            at = SHIM_LO - size;
++            if (at < win_lo) continue;
++        }
++        return (uint32_t)at;
++    }
++    return 0;
++}
++
++static uint32_t vm_reserve_locked(uint32_t va, uint32_t size, int top_down) {
+     if (!size) return 0;
+     uint64_t lo = va & ~(uint64_t)(GRAN - 1);
+     uint64_t hi = ((uint64_t)(va ? va : 0) + size + GRAN - 1) & ~(uint64_t)(GRAN - 1);
+     if (!va) {
+         uint64_t n = ((uint64_t)size + GRAN - 1) & ~(uint64_t)(GRAN - 1);
+         if (n >= SPAN) return 0;
+-        lo = find_gap((uint32_t)n);
++        lo = top_down ? find_gap_top((uint32_t)n) : find_gap((uint32_t)n);
          if (!lo) return 0;
          hi = lo + n;
 +#ifdef __vita__
@@ -1502,7 +1716,18 @@ index fb5e250..8a18fb2 100644
      add_range(lo, hi);
      return (uint32_t)lo;
  }
-@@ -251,7 +311,11 @@ uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
+@@ -241,8 +325,9 @@ static uint32_t vm_reserve_locked(uint32_t va, uint32_t size) {
+ uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
+     hle_mem_init();
+     pthread_mutex_lock(&g_mem_lock);
+-    uint32_t r = vm_reserve_locked(va, size);
++    uint32_t r = vm_reserve_locked(va, size, 0);
+     pthread_mutex_unlock(&g_mem_lock);
++    if (!r && !va && hle_on_alloc_fail) hle_on_alloc_fail("pages", size);
+     return r;
+ }
+ 
+@@ -251,7 +336,11 @@ uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
  static void vm_release_locked(uint32_t va) {
      for (int i = 0; i < g_nrng; i++) {
          if (g_rng[i].lo != va) continue;
@@ -1514,7 +1739,7 @@ index fb5e250..8a18fb2 100644
          memmove(&g_rng[i], &g_rng[i + 1], sizeof g_rng[0] * (size_t)(g_nrng - i - 1));
          g_nrng--;
          return;
-@@ -267,12 +331,16 @@ void hle_vm_release(uint32_t va, uint32_t size) {
+@@ -267,12 +356,16 @@ void hle_vm_release(uint32_t va, uint32_t size) {
  /* Decommit: the range reads as zero when touched again. Whole host pages are
   * replaced (dropping their memory); the partial ones at either end cleared. */
  void hle_vm_zero(uint32_t va, uint32_t size) {
@@ -1531,7 +1756,96 @@ index fb5e250..8a18fb2 100644
  }
  
  /* ---- the heap ----
-@@ -494,7 +562,9 @@ int hle_guest_format(char *out, size_t n, const char *fmt, uint32_t args) {
+@@ -304,7 +397,7 @@ static uint32_t small_alloc(int c) {
+     if (va) { g_free[c] = *(uint32_t *)host(va + HDR); return va; }
+     uint32_t sz = class_size(c);
+     if (g_carve + sz > g_carve_end || !g_carve) {
+-        uint32_t r = vm_reserve_locked(0, CARVE);
++        uint32_t r = vm_reserve_locked(0, CARVE, 0);
+         if (!r) return 0;
+         g_carve = r, g_carve_end = r + CARVE;
+     }
+@@ -319,7 +412,9 @@ void *hle_heap_alloc(uint32_t n, int zero) {
+     uint32_t total = n + HDR, va;
+     int c = total <= SMALL_MAX ? class_of(total) : -1;
+     pthread_mutex_lock(&g_mem_lock);
+-    va = c >= 0 ? small_alloc(c) : vm_reserve_locked(0, total);
++    /* Segregate large (>= 512 KB) allocations top-down from ANY_HI so permanent
++     * small carves / medium buffers pack bottom-up without splitting large gaps. */
++    va = c >= 0 ? small_alloc(c) : vm_reserve_locked(0, total, total >= 0x80000u);
+     pthread_mutex_unlock(&g_mem_lock);
+     if (!va) { if (hle_on_alloc_fail) hle_on_alloc_fail("heap", n); return NULL; }
+     uint32_t *h = (uint32_t *)host(va);
+@@ -359,6 +454,56 @@ void *hle_heap_realloc(void *u, uint32_t n, int zero) {
+     hle_heap_free(u);
+     return p;
+ }
++
++void hle_vm_get_stats(hle_vm_stats_t *out) {
++    if (!out) return;
++    memset(out, 0, sizeof *out);
++    hle_mem_init();
++    pthread_mutex_lock(&g_mem_lock);
++    if (ANY_HI > ANY_LO) {
++        uint64_t total = (uint64_t)ANY_HI - (uint64_t)ANY_LO;
++        uint64_t used = 0, largest = 0, cur = ANY_LO;
++        for (int i = 0; i < g_nrng; i++) {
++            uint64_t lo = g_rng[i].lo, hi = g_rng[i].hi;
++            if (lo < ANY_LO) lo = ANY_LO;
++            if (hi > ANY_HI) hi = ANY_HI;
++            if (hi <= lo) continue;
++            if (lo > cur) {
++                uint64_t gap = lo - cur;
++                if (gap > largest) largest = gap;
++            }
++            used += (hi - lo);
++            if (hi > cur) cur = hi;
++            uint32_t rlo = (uint32_t)lo;
++            uint32_t rsz = (uint32_t)(hi - lo);
++            uint32_t pos = out->top_count;
++            if (pos < 8u) {
++                out->top_count = pos + 1u;
++            } else if (rsz <= out->top[7].size) {
++                continue;
++            } else {
++                pos = 7u;
++            }
++            while (pos > 0u && out->top[pos - 1u].size < rsz) {
++                out->top[pos] = out->top[pos - 1u];
++                pos--;
++            }
++            out->top[pos].lo = rlo;
++            out->top[pos].size = rsz;
++        }
++        if ((uint64_t)ANY_HI > cur) {
++            uint64_t gap = (uint64_t)ANY_HI - cur;
++            if (gap > largest) largest = gap;
++        }
++        out->total_bytes  = (uint32_t)total;
++        out->used_bytes   = (uint32_t)used;
++        out->free_bytes   = (uint32_t)(total > used ? total - used : 0);
++        out->largest_free = (uint32_t)largest;
++        out->range_count  = (uint32_t)g_nrng;
++        out->max_ranges   = MAX_RANGES;
++    }
++    pthread_mutex_unlock(&g_mem_lock);
++}
+ #endif
+ 
+ /* ================================================================ both */
+@@ -409,6 +554,11 @@ uint32_t hle_scratch_copy(const void *src, uint32_t n) {
+     return va;
+ }
+ void hle_scratch_release(uint32_t mark) { if (g_scr_lo) g_scr_top = mark ? mark : g_scr_lo; }
++void hle_scratch_free_thread(void) {
++    uint32_t lo = g_scr_lo;
++    g_scr_lo = g_scr_top = 0;
++    if (lo) hle_heap_free(hle_ptr(lo));
++}
+ 
+ /* ---- printf with the guest's arguments ----
+  * wsprintfA and a game's own debug printf hand over a format and their
+@@ -494,7 +644,9 @@ int hle_guest_format(char *out, size_t n, const char *fmt, uint32_t args) {
  
  uint32_t hle_guest_str_or_atom(const char *s) {
      if ((uintptr_t)s < 0x10000u) return (uint32_t)(uintptr_t)s;
@@ -1653,10 +1967,68 @@ index 436a89e..4ac188c 100644
      int best = -1;
      size_t best_len = 0;
 diff --git a/runtime/win32hle/host_lite.c b/runtime/win32hle/host_lite.c
-index 3a536fd..737d0c1 100644
+index 3a536fd..e414c3a 100644
 --- a/runtime/win32hle/host_lite.c
 +++ b/runtime/win32hle/host_lite.c
-@@ -170,7 +170,11 @@ static void regs_load(const regs_t *r) {
+@@ -21,6 +21,9 @@
+ #include <pthread.h>
+ #include <sched.h>
+ #include <time.h>
++#ifdef __vita__
++#include <psp2/kernel/processmgr.h>
++#endif
+ #include "win32hle.h"
+ 
+ /* ------------------------------------------------------------ register file
+@@ -53,17 +56,25 @@ uint32_t  g_fs_base, g_gs_base;
+ ptrdiff_t g_mem_base = 0;   /* flat: 0; based: set by hle_mem_init (guest_mem.c) */
+ uint32_t  g_cur_func;
+ const char *g_cur_import;
++uint32_t  g_call_ring[16];
++uint32_t  g_call_ring_idx;
+ uint32_t  g_icall_trace[ICALL_TRACE_SIZE], g_icall_from[ICALL_TRACE_SIZE];
+ uint32_t  g_icall_trace_idx, g_icall_count;
+ 
+ int win32hle_trace;
+ 
++void __attribute__((weak)) re3_dump_call_ring(const char *reason) {
++    (void)reason;
++}
++
+ void hle_fatal(const char *fmt, ...) {
+     va_list ap; va_start(ap, fmt);
+     fprintf(stderr, "[win32hle] FATAL: ");
+     vfprintf(stderr, fmt, ap);
+     fprintf(stderr, "\n");
+     va_end(ap);
++    fflush(stderr);
++    re3_dump_call_ring("hle_fatal");
+     abort();
+ }
+ 
+@@ -94,6 +105,11 @@ void hle_fatal(const char *fmt, ...) {
+ static pthread_mutex_t g_mach = PTHREAD_MUTEX_INITIALIZER;
+ static volatile int      g_waiters;     /* threads blocked in mach_take */
+ static volatile unsigned g_owner_gen;   /* bumped on every take */
++#if defined(__vita__) && defined(RE3_VITA_ENABLE_PERF) && RE3_VITA_ENABLE_PERF
++static volatile uint32_t g_mach_owner_tid;
++static volatile uint32_t g_mach_prev_tid;
++static volatile uint32_t g_mach_prev_func;
++#endif
+ 
+ extern volatile unsigned hle_dbg_takes;
+ int hle_debug_waiters(void) { return g_waiters; }
+@@ -111,6 +127,9 @@ static volatile int    g_hand_watchers;
+ static void mach_take(void) {
+     __sync_fetch_and_add(&g_waiters, 1);
+     pthread_mutex_lock(&g_mach);
++#if defined(__vita__) && defined(RE3_VITA_ENABLE_PERF) && RE3_VITA_ENABLE_PERF
++    g_mach_owner_tid = hle_thread_id();
++#endif
+     __sync_fetch_and_sub(&g_waiters, 1);
+     g_owner_gen++;
+     hle_dbg_takes++;
+@@ -170,7 +189,11 @@ static void regs_load(const regs_t *r) {
  /* A guest thread's stack and simulated TIB. Lifted code reads fs:[n] as
   * MEM32(g_fs_base + n); the host's own TLS stays separate, so a guest SEH frame
   * never lands on a chain the host walks. */
@@ -1668,7 +2040,84 @@ index 3a536fd..737d0c1 100644
  
  static uint32_t make_tib(uint32_t lo, uint32_t hi) {
      uint32_t *t = (uint32_t *)hle_alloc(0x1000);
-@@ -238,7 +242,8 @@ void hle_yield(void) {
+@@ -182,7 +205,7 @@ static uint32_t make_tib(uint32_t lo, uint32_t hi) {
+     return hle_va(t);
+ }
+ 
+-typedef struct { regs_t r; int depth, inited; } mstate;
++typedef struct { regs_t r; int depth, inited; uint32_t stack; } mstate;
+ static __thread mstate g_ms;
+ 
+ void mach_enter(void) {
+@@ -190,6 +213,7 @@ void mach_enter(void) {
+         if (!g_ms.inited) {
+             uint32_t lo = hle_vm_reserve(0, GUEST_STACK);
+             if (!lo) hle_fatal("no guest memory for a thread's stack");
++            g_ms.stack    = lo;
+             g_ms.r.esp    = lo + GUEST_STACK - 64;
+             g_ms.r.fs     = make_tib(lo, lo + GUEST_STACK);
+             g_ms.r.fpu_cw = 0x027F;
+@@ -202,9 +226,25 @@ void mach_enter(void) {
+ void mach_leave(void) {
+     if (--g_ms.depth == 0) {
+         regs_save(&g_ms.r);
++#if defined(__vita__) && defined(RE3_VITA_ENABLE_PERF) && RE3_VITA_ENABLE_PERF
++        g_mach_prev_tid = hle_thread_id();
++        g_mach_prev_func = g_cur_func;
++#endif
+         pthread_mutex_unlock(&g_mach);
+     }
+ }
++void hle_thread_end(void) {
++    hle_scratch_free_thread();
++    if (!g_ms.inited && !g_ms.stack && !g_ms.r.fs) return;
++    uint32_t fs = g_ms.r.fs;
++    uint32_t stack = g_ms.stack;
++    g_ms.r.fs = 0;
++    g_ms.stack = 0;
++    g_ms.inited = 0;
++    g_ms.depth = 0;
++    if (fs) hle_free(hle_ptr(fs));
++    if (stack) hle_vm_release(stack, GUEST_STACK);
++}
+ 
+ /* Give the machine up around a wait (a Sleep, an event, a contended critical
+  * section). The registers go with it; nothing between begin and end may touch
+@@ -214,6 +254,10 @@ void hle_block_begin(void) {
+     if (!g_ms.depth) return;
+     regs_save(&g_ms.r);
+     g_block_gen = g_owner_gen;
++#if defined(__vita__) && defined(RE3_VITA_ENABLE_PERF) && RE3_VITA_ENABLE_PERF
++    g_mach_prev_tid = hle_thread_id();
++    g_mach_prev_func = g_cur_func;
++#endif
+     pthread_mutex_unlock(&g_mach);
+ }
+ /* The mutex is not fair: a thread that gives the machine up for a moment
+@@ -223,9 +267,22 @@ void hle_block_begin(void) {
+  * first lets a waiter have its turn. */
+ void hle_block_end(void) {
+     if (!g_ms.depth) return;
++#if defined(__vita__) && defined(RE3_VITA_ENABLE_PERF) && RE3_VITA_ENABLE_PERF
++    uint64_t t0 = sceKernelGetProcessTimeWide();
++    uint32_t seen_holder = g_mach_owner_tid;
++#endif
+     hand_wait(g_block_gen);
+     mach_take();
+     regs_load(&g_ms.r);
++#if defined(__vita__) && defined(RE3_VITA_ENABLE_PERF) && RE3_VITA_ENABLE_PERF
++    uint64_t dt_us = sceKernelGetProcessTimeWide() - t0;
++    if (dt_us >= 50000ull) {
++        fprintf(stderr, "[mach-wait] %.1f ms (tid=%u func=0x%08X, holder_at_enter=%u, prev_owner=%u prev_func=0x%08X)\n",
++                (double)dt_us * 0.001, hle_thread_id(), g_cur_func,
++                seen_holder, g_mach_prev_tid, g_mach_prev_func);
++        fflush(stderr);
++    }
++#endif
+ }
+ 
+ /* Let a waiting thread have the machine, if there is one. The mutex is not
+@@ -238,7 +295,8 @@ void hle_yield(void) {
      hle_block_begin();
      hand_wait(gen);
      if (g_owner_gen != gen) hle_dbg_handed++; else if (g_waiters) hle_dbg_timeouts++;
@@ -1678,6 +2127,46 @@ index 3a536fd..737d0c1 100644
  }
  
  /* ------------------------------------------------------------- dispatch
+@@ -286,12 +344,12 @@ const char *hle_name(uint32_t va) {
+ 
+ /* The shim VA last dispatched, so the unimplemented-import stub can name itself
+  * (its fn is shared, so it learns which import it is from here). */
+-static uint32_t g_last_import_va;
++static __thread uint32_t g_last_import_va;
+ 
+ /* An import VA that is one of our synthetic shim VAs resolves to its shim,
+- * entered through shim_entry: the lookup and the call are back to back on the
+- * thread that holds the machine, so the index passes through a global. */
+-static volatile uint32_t g_pending_shim;
++ * entered through shim_entry: use __thread storage so a cooperative yield
++ * inside a shim or between lookup and entry can never race across threads. */
++static __thread uint32_t g_pending_shim;
+ /* Per-import time (inclusive: a shim that runs guest callbacks counts them)
+  * on the thread that called hle_mark_main_thread (the game's main loop, so a
+  * worker blocked in a wait does not hide what the loop does), and the import
+@@ -346,13 +404,20 @@ uint64_t hle_ticks_ns(uint64_t d) {
+ static void shim_entry(void) {
+     uint32_t i = g_pending_shim;
+     if (g_waiters) hle_yield();
+-    g_last_import_va = g_shim[i].va;                     /* again: the thread that ran meanwhile set its own */
++    g_last_import_va = g_shim[i].va;                     /* restore after yield before calling shim */
+     g_cur_import = g_shim[i].name;
+-    if (!(hle_shim_timing && t_is_main)) { g_shim[i].fn(); return; }
++    if (!(hle_shim_timing && t_is_main)) {
++        g_shim[i].fn();
++        g_last_import_va = g_shim[i].va;
++        g_cur_import = g_shim[i].name;
++        return;
++    }
+     int outer = hle_in_shim_main;
+     hle_in_shim_main = (int)i;
+     uint64_t t0 = hle_ticks();
+     g_shim[i].fn();
++    g_last_import_va = g_shim[i].va;
++    g_cur_import = g_shim[i].name;
+     hle_shim_ns_main[i] += hle_ticks_ns(hle_ticks() - t0);
+     hle_in_shim_main = outer;
+ }
 diff --git a/runtime/win32hle/kernel32.c b/runtime/win32hle/kernel32.c
 index 6d59508..f3ec203 100644
 --- a/runtime/win32hle/kernel32.c
@@ -1986,7 +2475,7 @@ index 6d59508..f3ec203 100644
  }
  static void k_WaitForSingleObject(void) { uint32_t h = A32(0); RET(hle_wait(1, &h, 0, A32(1)), 2); }
 diff --git a/runtime/win32hle/kernel32_crt.c b/runtime/win32hle/kernel32_crt.c
-index b4b150c..7536b45 100644
+index b4b150c..5966482 100644
 --- a/runtime/win32hle/kernel32_crt.c
 +++ b/runtime/win32hle/kernel32_crt.c
 @@ -34,6 +34,7 @@
@@ -1997,15 +2486,17 @@ index b4b150c..7536b45 100644
  static void *thread_trampoline(void *p) {
      struct thread_arg *a = (struct thread_arg *)p;
      hle_thread_id_adopt(a->tid);                     /* the id CreateThread gave out (PostThreadMessageA) */
-@@ -42,6 +43,7 @@ static void *thread_trampoline(void *p) {
+@@ -41,7 +42,9 @@ static void *thread_trampoline(void *p) {
+     t_self = a;
      uint32_t args[1] = { a->param };
      a->code = hle_call_guest(a->start, 1, args);
++    hle_thread_end();
      a->done = 1;
 +    hle_wait_wake();
      return NULL;
  }
  static void k_CreateThread(void) {             /* (sa, stack, start, param, flags, &tid) */
-@@ -50,8 +52,28 @@ static void k_CreateThread(void) {             /* (sa, stack, start, param, flag
+@@ -50,8 +53,28 @@ static void k_CreateThread(void) {             /* (sa, stack, start, param, flag
      a->tid = hle_thread_id_new();
      uint32_t h = hle_handle_alloc(HLE_H_THREAD, a);
      pthread_t t;
@@ -2034,14 +2525,19 @@ index b4b150c..7536b45 100644
      uint32_t ptid = A32(5); if (ptid) MEM32(ptid) = a->tid;
      RET(h, 6);
  }
-@@ -66,6 +88,7 @@ static void k_ResumeThread(void) {
+@@ -65,8 +88,11 @@ static void k_ResumeThread(void) {
+ /* ExitThread from lifted code: the machine is given up first (the thread
   * will never hand it back), then the thread ends where it stands. */
  static void k_ExitThread(void) {
-     if (t_self) t_self->code = A32(0), t_self->done = 1;
-+    hle_wait_wake();
+-    if (t_self) t_self->code = A32(0), t_self->done = 1;
++    uint32_t code = A32(0);
      hle_block_begin();
++    if (t_self) hle_thread_end();
++    if (t_self) t_self->code = code, t_self->done = 1;
++    hle_wait_wake();
      pthread_exit(NULL);
  }
+ static void k_GetExitCodeThread(void) {        /* (h, &code) */
 diff --git a/runtime/win32hle/kernel32_ext.c b/runtime/win32hle/kernel32_ext.c
 index 8ec90c5..4408f4c 100644
 --- a/runtime/win32hle/kernel32_ext.c
@@ -2522,7 +3018,7 @@ index 3b68a40..bbdfa19 100644
  }
  static void u_PostQuitMessage(void) { g_quit = 1, g_quit_code = A32(0); RETV(1); }
 diff --git a/runtime/win32hle/win32hle.h b/runtime/win32hle/win32hle.h
-index 240ed24..ec8b94f 100644
+index 240ed24..5d5eee0 100644
 --- a/runtime/win32hle/win32hle.h
 +++ b/runtime/win32hle/win32hle.h
 @@ -43,17 +43,25 @@ typedef uint32_t win_handle;   /* HANDLE/HWND/HDC/HMODULE/HBITMAP... */
@@ -2552,7 +3048,43 @@ index 240ed24..ec8b94f 100644
  }
  #endif
  
-@@ -299,6 +307,8 @@ extern const win32hle_shim win32hle_module[];         /* modules, resources, cur
+@@ -86,6 +94,17 @@ void     hle_heap_free(void *p);
+ int      hle_heap_ok(const void *p);                    /* one of this heap's blocks */
+ uint32_t hle_heap_size(const void *p);
+ void     hle_heap_resize(void *p, uint32_t n);          /* shrink in place (the header's size) */
++typedef struct {
++    uint32_t total_bytes;
++    uint32_t used_bytes;
++    uint32_t free_bytes;
++    uint32_t largest_free;
++    uint32_t range_count;
++    uint32_t max_ranges;
++    uint32_t top_count;
++    struct { uint32_t lo, size; } top[8];
++} hle_vm_stats_t;
++void     hle_vm_get_stats(hle_vm_stats_t *out);
+ uint32_t hle_guest_strdup(const char *s);               /* a heap copy, for a host string the guest keeps */
+ /* This thread's scratch in guest memory, for a structure handed to the guest
+  * for the length of one call (a CREATESTRUCT, a QueryInterface's out pointer).
+@@ -94,6 +113,7 @@ uint32_t hle_scratch_mark(void);
+ uint32_t hle_scratch(uint32_t n);                       /* zeroed, 16-byte aligned */
+ uint32_t hle_scratch_copy(const void *src, uint32_t n);
+ void     hle_scratch_release(uint32_t mark);
++void     hle_scratch_free_thread(void);
+ /* printf with a guest format's arguments read from guest memory at args
+  * (wsprintfA, a game's debug printf): %s is a VA. Returns the length. */
+ int      hle_guest_format(char *out, size_t n, const char *fmt, uint32_t args);
+@@ -165,6 +185,9 @@ void  hle_block_begin(void);
+ void  hle_block_end(void);
+ /* Inside a shim: hand the machine to a waiting thread, if any. */
+ void  hle_yield(void);
++/* Free a guest CreateThread thread's stack, TIB, and per-thread scratch once
++ * it has ended and given up the machine lock. */
++void  hle_thread_end(void);
+ 
+ /* ---- user32 message queue, host-callable ----
+  * So the optional SDL present/input layer can inject translated events, and a
+@@ -299,6 +322,8 @@ extern const win32hle_shim win32hle_module[];         /* modules, resources, cur
  extern const win32hle_shim win32hle_gdi32[];
  extern const win32hle_shim win32hle_gdidc[];          /* DCs, fonts, text (SDL2_ttf) */
  uint32_t hle_gdi_surface_dc(uint8_t *px, int w, int h, int pitch, int bpp);   /* a DC drawing into those pixels */
@@ -2561,7 +3093,7 @@ index 240ed24..ec8b94f 100644
  /* A GDI game's screen: the pixels its window DCs (GetDC, BeginPaint) draw
   * into, at the display mode's size; screen.c shows them when there is no
   * DirectDraw primary. seq changes when they may have. */
-@@ -372,6 +382,10 @@ extern int (*hle_screen_overlay_hook)(const uint8_t *px16, int pitch, int w, int
+@@ -372,6 +397,10 @@ extern int (*hle_screen_overlay_hook)(const uint8_t *px16, int pitch, int w, int
                                        uint32_t *ov, int *dx, int *dy, int *dw, int *dh);
  int  hle_screen_scale(const char *name);   /* sharp, smooth, crt, nearest, integer: 0 if unknown */
  void hle_screen_bars(int blur);            /* the bars beside the picture: a blur of it, or black */

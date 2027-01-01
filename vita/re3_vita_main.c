@@ -14,7 +14,20 @@
 #ifndef RE3_VITA_ENABLE_LOG
 #define RE3_VITA_ENABLE_LOG 0
 #endif
+#ifndef RE3_VITA_ENABLE_DIAG_LOG
+#define RE3_VITA_ENABLE_DIAG_LOG RE3_VITA_ENABLE_LOG
+#endif
+#ifndef RE3_VITA_ENABLE_SNAP
+#define RE3_VITA_ENABLE_SNAP 0
+#endif
+#ifndef RE3_VITA_ENABLE_PERF
+#define RE3_VITA_ENABLE_PERF RE3_VITA_ENABLE_LOG
+#endif
+#ifndef RE3_VITA_ENABLE_HOT
+#define RE3_VITA_ENABLE_HOT RE3_VITA_ENABLE_LOG
+#endif
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +42,8 @@
 #include <psp2/kernel/processmgr.h>
 #if RE3_VITA_ENABLE_LOG
 #include <psp2/rtc.h>
+#endif
+#if RE3_VITA_ENABLE_DIAG_LOG
 #define VITA_LOG(...)      do { fprintf(stderr, __VA_ARGS__); fflush(stderr); } while (0)
 #define VITA_LOG_SYNC()    do { fflush(stderr); sceIoSync("ux0:", 0); } while (0)
 #else
@@ -38,10 +53,10 @@
 #include "win32hle.h"
 #include "host.h"
 
-/* Reserve generous stack for lifted code on the main thread, while keeping
- * room for eboot.bin + newlib heap + vitaGL pools + Vita guest MemBlock. */
+/* Reserve generous stack for lifted code on the main thread, and 128 MB
+ * newlib heap so DirectSound BGM PCM buffers fit on the host heap. */
 unsigned int sceUserMainThreadStackSize = 6 * 1024 * 1024;
-unsigned int _newlib_heap_size_user     = 48 * 1024 * 1024;
+unsigned int _newlib_heap_size_user     = 128 * 1024 * 1024;
 
 extern const win32hle_shim re3_shims[], re3_diag_shims[], re3_early_shims[]; /* re3_shims.c */
 void re3_vita_pad_init(void);                                                /* re3_vita_pad.c */
@@ -52,6 +67,119 @@ void vita_present_set_aspect(int fit);                                       /* 
 
 static char g_dir[512];
 static char g_exe[64];
+
+extern ptrdiff_t g_mem_base;
+extern uint32_t g_esp, g_cur_func;
+extern const char *g_cur_import;
+extern uint32_t g_call_ring[16];
+extern uint32_t g_call_ring_idx;
+
+static volatile sig_atomic_t g_in_fault_dump;
+
+static void re3_format_room_name(char *buf, size_t sz) {
+    if (!g_mem_base) {
+        snprintf(buf, sz, "unmapped");
+        return;
+    }
+    const uint8_t *base = (const uint8_t *)g_mem_base;
+    int16_t stage = *(const int16_t *)(base + 0x00A61146u);
+    int16_t room  = *(const int16_t *)(base + 0x00A61148u);
+    if (stage >= 0 && stage < 15 && room >= 0 && room <= 0xFF) {
+        const uint8_t *hex_lut = base + 0x0051AFD0u;
+        char c0 = (char)hex_lut[1 + stage];
+        char c1 = (char)hex_lut[(room >> 4) & 0xF];
+        char c2 = (char)hex_lut[room & 0xF];
+        snprintf(buf, sz, "R%c%c%c (stage=%d room=0x%02X)", c0, c1, c2, (int)stage, (unsigned)room);
+    } else {
+        snprintf(buf, sz, "stage=%d room=0x%04X", (int)stage, (unsigned)(uint16_t)room);
+    }
+}
+
+void re3_dump_call_ring(const char *reason) {
+    uint32_t idx = g_call_ring_idx;
+    fprintf(stderr, "[call-ring] reason=%s g_cur_func=0x%08X g_cur_import=%s g_esp=0x%08X recent16(old->new):",
+            reason ? reason : "?", g_cur_func, g_cur_import ? g_cur_import : "none", g_esp);
+    for (uint32_t k = 0; k < 16u; k++) {
+        uint32_t va = g_call_ring[(idx + k) & 15u];
+        fprintf(stderr, " %08X", va);
+    }
+    fprintf(stderr, "\n");
+    fflush(stderr);
+    sceIoSync("ux0:", 0);
+}
+
+volatile uint32_t g_esp_drift_hits = 0;
+const char *g_esp_drift_last_site = "none";
+int32_t g_esp_drift_last_delta = 0;
+
+void re3_log_esp_drift(const char *site, uint32_t saved_esp, uint32_t drifted_esp) {
+    g_esp_drift_hits++;
+    g_esp_drift_last_site = site ? site : "?";
+    g_esp_drift_last_delta = (int32_t)(drifted_esp - saved_esp);
+    char room_buf[64];
+    re3_format_room_name(room_buf, sizeof room_buf);
+    fprintf(stderr, "[esp-guard] DRIFT corrected at %s room=%s saved_esp=0x%08X drifted=0x%08X delta=%d\n",
+            site ? site : "?", room_buf, saved_esp, drifted_esp, (int32_t)(drifted_esp - saved_esp));
+    re3_dump_call_ring("esp_drift");
+}
+
+static void vita_on_alloc_fail(const char *what, uint32_t n) {
+    static uint32_t s_oom_hits = 0;
+    s_oom_hits++;
+    hle_vm_stats_t st;
+    hle_vm_get_stats(&st);
+    char room_buf[64];
+    re3_format_room_name(room_buf, sizeof room_buf);
+    fprintf(stderr,
+            "[oom] #%u what=%s req=%u room=%s g_cur_func=0x%08X arena_total=%u used=%u free=%u largest_free=%u ranges=%u/%u\n",
+            s_oom_hits, what ? what : "?", n, room_buf, g_cur_func,
+            st.total_bytes, st.used_bytes, st.free_bytes, st.largest_free,
+            st.range_count, st.max_ranges);
+    if (st.top_count > 0u) {
+        fprintf(stderr, "[oom] top_ranges:");
+        for (uint32_t i = 0u; i < st.top_count; i++) {
+            fprintf(stderr, " 0x%08X(%u)", st.top[i].lo, st.top[i].size);
+        }
+        fprintf(stderr, "\n");
+    }
+    fflush(stderr);
+    if (s_oom_hits <= 8u || (s_oom_hits & 63u) == 0u) {
+        sceIoSync("ux0:", 0);
+    }
+}
+
+static void fault_signal_handler(int sig) {
+    signal(sig, SIG_DFL);
+    if (g_in_fault_dump) {
+        raise(sig);
+        return;
+    }
+    g_in_fault_dump = 1;
+    char room_buf[64];
+    re3_format_room_name(room_buf, sizeof room_buf);
+    fprintf(stderr, "[exception] signal=%d room=%s g_cur_func=0x%08X g_cur_import=%s g_esp=0x%08X\n",
+            sig, room_buf, g_cur_func, g_cur_import ? g_cur_import : "none", g_esp);
+    re3_dump_call_ring("exception");
+    raise(sig);
+}
+
+static void install_fault_handlers(void) {
+#ifdef SIGSEGV
+    signal(SIGSEGV, fault_signal_handler);
+#endif
+#ifdef SIGBUS
+    signal(SIGBUS, fault_signal_handler);
+#endif
+#ifdef SIGILL
+    signal(SIGILL, fault_signal_handler);
+#endif
+#ifdef SIGFPE
+    signal(SIGFPE, fault_signal_handler);
+#endif
+#ifdef SIGABRT
+    signal(SIGABRT, fault_signal_handler);
+#endif
+}
 
 static int file_exists(const char *path) {
     struct stat st;
@@ -291,22 +419,29 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* Always open lightweight event-driven log with immediate flush; when RE3_VITA_ENABLE_LOG=1
+     * use a timestamped file ux0:data/re3/re3_YYYYMMDD_HHMMSS.log. Sub-flags control overhead. */
+    char log_path[128] = "ux0:data/re3/re3.log";
 #if RE3_VITA_ENABLE_LOG
-    char log_path[600];
-    SceDateTime dt;
-    if (sceRtcGetCurrentClockLocalTime(&dt) >= 0) {
-        snprintf(log_path, sizeof log_path, "ux0:data/re3/re3_%04u%02u%02u_%02u%02u%02u.log",
-                 (unsigned)dt.year, (unsigned)dt.month, (unsigned)dt.day,
-                 (unsigned)dt.hour, (unsigned)dt.minute, (unsigned)dt.second);
-    } else {
-        snprintf(log_path, sizeof log_path, "ux0:data/re3/re3.log");
+    {
+        SceDateTime dt;
+        if (sceRtcGetCurrentClockLocalTime(&dt) >= 0) {
+            snprintf(log_path, sizeof log_path,
+                     "ux0:data/re3/re3_%04u%02u%02u_%02u%02u%02u.log",
+                     (unsigned)dt.year, (unsigned)dt.month, (unsigned)dt.day,
+                     (unsigned)dt.hour, (unsigned)dt.minute, (unsigned)dt.second);
+        }
     }
+#endif
     freopen(log_path, "w", stderr);
     setvbuf(stderr, NULL, _IONBF, 0);
-
-    VITA_LOG("[re3] PS Vita gameplay build (native GTE+JPEG+OT HLE, 4x MSAA, log=%s)\n", log_path);
-    VITA_LOG_SYNC();
-#endif
+    install_fault_handlers();
+    hle_on_alloc_fail = vita_on_alloc_fail;
+    fprintf(stderr, "[re3] PS Vita event log ready (%s, diag_log=%d, snap=%d, perf=%d, hot=%d)\n",
+            log_path, RE3_VITA_ENABLE_DIAG_LOG, RE3_VITA_ENABLE_SNAP,
+            RE3_VITA_ENABLE_PERF, RE3_VITA_ENABLE_HOT);
+    fflush(stderr);
+    sceIoSync("ux0:", 0);
 
     load_env();
     ensure_bio3_ini();
@@ -323,7 +458,7 @@ int main(int argc, char **argv) {
 
     /* Allocate the contiguous Vita guest MemBlock BEFORE vitaGL initializes. */
     hle_mem_init();
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
     fflush(stderr);
 #endif
 
@@ -345,7 +480,7 @@ int main(int argc, char **argv) {
     vita_present_set_aspect(fit);
     re3_vita_pad_set_aspect(fit);
     re3_vita_pad_init();
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
     fflush(stderr);
 #endif
 

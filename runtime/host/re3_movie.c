@@ -56,7 +56,16 @@
 #endif
 
 static int g_trace;
-#if !defined(__vita__) || (defined(RE3_VITA_ENABLE_LOG) && RE3_VITA_ENABLE_LOG)
+#ifdef __vita__
+#ifndef RE3_VITA_ENABLE_DIAG_LOG
+#ifdef RE3_VITA_ENABLE_LOG
+#define RE3_VITA_ENABLE_DIAG_LOG RE3_VITA_ENABLE_LOG
+#else
+#define RE3_VITA_ENABLE_DIAG_LOG 0
+#endif
+#endif
+#endif
+#if !defined(__vita__) || RE3_VITA_ENABLE_DIAG_LOG
 #define TRACE(...)      do { if (g_trace) fprintf(stderr, __VA_ARGS__); } while (0)
 #define MOVIE_LOG(...)  do { fprintf(stderr, __VA_ARGS__); } while (0)
 #else
@@ -116,6 +125,14 @@ static int obj_find(uint32_t obj) {
     return -1;
 }
 static movie *M(uint32_t obj) { int i = obj_find(obj); return i >= 0 ? g_obj[i].m : NULL; }
+
+int re3_movie_is_playing(void) {
+    for (int i = 0; i < MAX_OBJS; i++) {
+        if (g_obj[i].obj && g_obj[i].kind == K_MMS && g_obj[i].m)
+            return 1;
+    }
+    return 0;
+}
 
 static double now_s(void) {
     struct timespec ts;

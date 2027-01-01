@@ -403,6 +403,7 @@ static void a_acmStreamConvert(void) {
     uint32_t frame = 2u * st->channels, block_out = st->samples_per_block * frame;
     const uint8_t *in_base = (const uint8_t *)hle_ptr(src);
     uint8_t *out_base = (uint8_t *)hle_ptr(dst);
+    if (!in_base || !out_base) RET(11, 3); /* MMSYSERR_INVALPARAM */
 
     uint32_t nblocks_in  = st->block_align ? (srclen / st->block_align) : 0u;
     uint32_t nblocks_out = block_out ? (dstlen / block_out) : 0u;

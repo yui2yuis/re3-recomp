@@ -206,10 +206,9 @@ static inline void gte_rtpt_core(uint8_t *g) {
         wr16(g + 0xBE + 2 * i, (uint16_t)sz);
         int32_t div = sz ? sz : 1;
 
-        /* Hardware VFP vdiv.f64 reciprocal (bit-exact for |ir*h| <= 2.15e9, div in [1..65535]) */
-        double inv = 1.000000000001 / (double)div;
-        int16_t sx = clamp_1024((int32_t)((double)(ir1 * h) * inv) + ofx);
-        int16_t sy = clamp_1024((int32_t)((double)(ir2 * h) * inv) + ofy);
+        /* Match original sub_00419050 exact truncating integer division */
+        int16_t sx = clamp_1024((int32_t)((int64_t)ir1 * (int64_t)h / (int64_t)div) + ofx);
+        int16_t sy = clamp_1024((int32_t)((int64_t)ir2 * (int64_t)h / (int64_t)div) + ofy);
         wrs16(g + 0xB0 + 4 * i, sx);
         wrs16(g + 0xB2 + 4 * i, sy);
     }
@@ -240,15 +239,14 @@ static inline void gte_rtpt_core(uint8_t *g) {
         wr16(g + 0xC2, (uint16_t)sz);
         int32_t div = sz ? sz : 1;
 
-        double inv = 1.000000000001 / (double)div;
-        int16_t sx = clamp_1024_flag((int32_t)((double)((int32_t)ir1 * h) * inv) + ofx, &flag, 0x4000u);
-        int16_t sy = clamp_1024_flag((int32_t)((double)((int32_t)ir2 * h) * inv) + ofy, &flag, 0x2000u);
+        int16_t sx = clamp_1024_flag((int32_t)((int64_t)ir1 * (int64_t)h / (int64_t)div) + ofx, &flag, 0x4000u);
+        int16_t sy = clamp_1024_flag((int32_t)((int64_t)ir2 * (int64_t)h / (int64_t)div) + ofy, &flag, 0x2000u);
         wrs16(g + 0xB8, sx);
         wrs16(g + 0xBA, sy);
 
         int32_t dqa = (int32_t)rds16(g + 0x7A);
         uint16_t dqb = rdu16(g + 0x7C);
-        uint32_t mac0 = (uint32_t)(uint16_t)((uint32_t)(int32_t)((double)(dqa * h) * inv) + (uint32_t)dqb);
+        uint32_t mac0 = (uint32_t)(uint16_t)((uint32_t)(int32_t)((int64_t)dqa * (int64_t)h / (int64_t)div) + (uint32_t)dqb);
         wr32(g + 0xD0, mac0);
         if (mac0 > 0xFFFu) {
             flag |= 0x1000u;
@@ -450,7 +448,10 @@ void __wrap_sub_00418A30(void) {
 void __wrap_sub_0041C5C0(void) {
     const uint8_t *g = gptr(g_ecx);
     uint32_t out_va = rd32(gptr(g_esp + 4u));
-    wr32(gptr(out_va), rd32(g + 0xD0));
+    uint32_t mac0 = rd32(g + 0xD0);
+    wr32(gptr(out_va), mac0);
+    g_eax = mac0;
+    g_ecx = out_va;
     g_esp += 8u;
 }
 
@@ -504,7 +505,9 @@ void __wrap_sub_00507BD0(void) { /* -> vtable[+0x1A0] = GetMAC0 (0x0041C5C0), cd
     uint8_t *g = gptr(obj);
     if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507BD0(); return; }
     uint32_t out_va = rd32(gptr(g_esp + 4u));
-    wr32(gptr(out_va), rd32(g + 0xD0));
+    uint32_t mac0 = rd32(g + 0xD0);
+    wr32(gptr(out_va), mac0);
+    g_eax = mac0;
     g_ecx = out_va;
     g_esp += 4u;
 }
@@ -792,15 +795,7 @@ void __wrap_sub_00419470(void) {
 
 
 /* ---- GTE CompMatrix (0x00415A20): thiscall, ret 0xc ---- */
-extern void __real_sub_00415A20(void);
-void __wrap_sub_00415A20(void) {
-    uint8_t *g = gptr(g_ecx);
-    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00415A20(); return; }
-    const uint8_t *sp = gptr(g_esp);
-    uint32_t m0_va  = rd32(sp + 4);
-    uint32_t m1_va  = rd32(sp + 8);
-    uint32_t dst_va = rd32(sp + 12);
-
+static inline uint32_t gte_comp_matrix_00415A20_core(uint8_t *g, uint32_t m0_va, uint32_t m1_va, uint32_t dst_va) {
     const uint8_t *m0 = gptr(m0_va);
     const uint8_t *m1 = gptr(m1_va);
     uint8_t *dst = gptr(dst_va);
@@ -826,8 +821,797 @@ void __wrap_sub_00415A20(void) {
     gte_mvmva_v0_tr_core(g);
     memcpy(dst + 0x14, g + 0xD4, 12);
 
-    g_eax = dst_va;
+    return dst_va;
+}
+
+extern void __real_sub_00415A20(void);
+void __wrap_sub_00415A20(void) {
+    uint8_t *g = gptr(g_ecx);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00415A20(); return; }
+    const uint8_t *sp = gptr(g_esp);
+    uint32_t m0_va  = rd32(sp + 4);
+    uint32_t m1_va  = rd32(sp + 8);
+    uint32_t dst_va = rd32(sp + 12);
+    g_eax = gte_comp_matrix_00415A20_core(g, m0_va, m1_va, dst_va);
     g_esp += 16u;
+}
+
+/* ---- Extra PS1 GTE inline helpers for skinning/lighting/matrix loops ---- */
+static inline void gte_set_rot_core(uint8_t *g, const uint8_t *m) {
+    memcpy(g + 0x10, m, 18);
+}
+static inline void gte_set_trans_core(uint8_t *g, const uint8_t *m) {
+    memcpy(g + 0x24, m + 0x14, 12);
+}
+static inline void gte_set_light_core(uint8_t *g, const uint8_t *m) {
+    memcpy(g + 0x30, m, 18);
+}
+static inline void gte_set_v0_core(uint8_t *g, const uint8_t *v) {
+    memcpy(g + 0x88, v, 8);
+}
+static inline void gte_set_v012_core(uint8_t *g, const uint8_t *v0, const uint8_t *v1, const uint8_t *v2) {
+    memcpy(g + 0x88, v0, 8);
+    memcpy(g + 0x90, v1, 8);
+    memcpy(g + 0x98, v2, 8);
+}
+static inline void gte_set_v012_packed_core(uint8_t *g, const uint8_t *v) {
+    memcpy(g + 0x88, v, 24);
+}
+static inline void gte_set_v0_i32_core(uint8_t *g, const uint8_t *v) {
+    wrs16(g + 0x88, (int16_t)rds32(v + 0));
+    wrs16(g + 0x8A, (int16_t)rds32(v + 4));
+    wrs16(g + 0x8C, (int16_t)rds32(v + 8));
+}
+static inline void gte_set_ir123_sv_core(uint8_t *g, const uint8_t *v) {
+    wr16(g + 0xA8, rdu16(v + 0));
+    wr16(g + 0xAA, rdu16(v + 2));
+    wr16(g + 0xAC, rdu16(v + 4));
+}
+static inline void gte_get_ir123_sv_core(const uint8_t *g, uint8_t *out) {
+    wr16(out + 0, rdu16(g + 0xA8));
+    wr16(out + 2, rdu16(g + 0xAA));
+    wr16(out + 4, rdu16(g + 0xAC));
+}
+static inline void gte_set_ir123_col_core(uint8_t *g, const uint8_t *in) {
+    wr16(g + 0xA8, rdu16(in + 0));
+    wr16(g + 0xAA, rdu16(in + 6));
+    wr16(g + 0xAC, rdu16(in + 12));
+}
+static inline void gte_get_ir123_col_core(const uint8_t *g, uint8_t *out) {
+    wr16(out + 0,  rdu16(g + 0xA8));
+    wr16(out + 6,  rdu16(g + 0xAA));
+    wr16(out + 12, rdu16(g + 0xAC));
+}
+static inline void gte_get_mac123_core(const uint8_t *g, uint8_t *out) {
+    memcpy(out, g + 0xD4, 12);
+}
+static inline void gte_set_rgb_core(uint8_t *g, const uint8_t *rgb) {
+    wr32(g + 0xA0, rd32(rgb));
+}
+static inline void gte_get_rgb012_core(const uint8_t *g, uint8_t *o0, uint8_t *o1, uint8_t *o2) {
+    wr32(o0, rd32(g + 0xC4));
+    wr32(o1, rd32(g + 0xC8));
+    wr32(o2, rd32(g + 0xCC));
+}
+static inline void gte_get_sxy012_core(const uint8_t *g, uint8_t *o0, uint8_t *o1, uint8_t *o2) {
+    wr32(o0, rd32(g + 0xB0));
+    wr32(o1, rd32(g + 0xB4));
+    wr32(o2, rd32(g + 0xB8));
+}
+static inline void gte_get_sxy012_packed_core(const uint8_t *g, uint8_t *o) {
+    memcpy(o, g + 0xB0, 12);
+}
+static inline void gte_get_sxy012_poly_core(const uint8_t *g, uint8_t *poly) {
+    wr32(poly + 0x08, rd32(g + 0xB0));
+    wr32(poly + 0x14, rd32(g + 0xB4));
+    wr32(poly + 0x20, rd32(g + 0xB8));
+}
+static inline void gte_get_sz123_core(const uint8_t *g, uint8_t *o0, uint8_t *o1, uint8_t *o2) {
+    wr32(o0, (uint32_t)rdu16(g + 0xBE));
+    wr32(o1, (uint32_t)rdu16(g + 0xC0));
+    wr32(o2, (uint32_t)rdu16(g + 0xC2));
+}
+static inline void gte_get_sz123_packed_core(const uint8_t *g, uint8_t *o) {
+    wr32(o + 0, (uint32_t)rdu16(g + 0xBE));
+    wr32(o + 4, (uint32_t)rdu16(g + 0xC0));
+    wr32(o + 8, (uint32_t)rdu16(g + 0xC2));
+}
+static inline void gte_mvmva_vx_core(uint8_t *g, uint32_t v_off, int use_tr) {
+    int16_t v[3] = { rds16(g + v_off), rds16(g + v_off + 2), rds16(g + v_off + 4) };
+    int32_t mac[3];
+    gte_mat3_vec3(g + 0x10, v, mac);
+    if (use_tr) {
+        mac[0] += rds32(g + 0x24);
+        mac[1] += rds32(g + 0x28);
+        mac[2] += rds32(g + 0x2C);
+    }
+    wrs32(g + 0xD4, mac[0]);
+    wrs32(g + 0xD8, mac[1]);
+    wrs32(g + 0xDC, mac[2]);
+    uint32_t flag = rd32(g + 0x84);
+    wrs16(g + 0xA8, clamp_s16_flag(mac[0], &flag, 0x01000000u));
+    wrs16(g + 0xAA, clamp_s16_flag(mac[1], &flag, 0x00800000u));
+    wrs16(g + 0xAC, clamp_s16_flag(mac[2], &flag, 0x00400000u));
+    wr32(g + 0x84, flag);
+}
+static inline void gte_gpf_core(uint8_t *g) {
+    int32_t ir0 = (int32_t)rds16(g + 0xA6);
+    int32_t m0 = (rds16(g + 0xA8) * ir0) >> 12;
+    int32_t m1 = (rds16(g + 0xAA) * ir0) >> 12;
+    int32_t m2 = (rds16(g + 0xAC) * ir0) >> 12;
+    wrs32(g + 0xD4, m0);
+    wrs32(g + 0xD8, m1);
+    wrs32(g + 0xDC, m2);
+    uint32_t flag = rd32(g + 0x84);
+    wrs16(g + 0xA8, clamp_s16_flag(m0, &flag, 0x01000000u));
+    wrs16(g + 0xAA, clamp_s16_flag(m1, &flag, 0x00800000u));
+    wrs16(g + 0xAC, clamp_s16_flag(m2, &flag, 0x00400000u));
+    wr32(g + 0xC4, rd32(g + 0xC8));
+    wr32(g + 0xC8, rd32(g + 0xCC));
+    g[0xCF] = g[0xA3];
+    g[0xCC] = clamp_u8_flag(m0, &flag, 0x00200000u);
+    g[0xCD] = clamp_u8_flag(m1, &flag, 0x00100000u);
+    g[0xCE] = clamp_u8_flag(m2, &flag, 0x00080000u);
+    wr32(g + 0x84, flag);
+}
+static inline void gte_gpl_core(uint8_t *g) {
+    int32_t ir0 = (int32_t)rds16(g + 0xA6);
+    int32_t m0 = rds32(g + 0xD4) + ((rds16(g + 0xA8) * ir0) >> 12);
+    int32_t m1 = rds32(g + 0xD8) + ((rds16(g + 0xAA) * ir0) >> 12);
+    int32_t m2 = rds32(g + 0xDC) + ((rds16(g + 0xAC) * ir0) >> 12);
+    wrs32(g + 0xD4, m0);
+    wrs32(g + 0xD8, m1);
+    wrs32(g + 0xDC, m2);
+    uint32_t flag = rd32(g + 0x84);
+    wrs16(g + 0xA8, clamp_s16_flag(m0, &flag, 0x01000000u));
+    wrs16(g + 0xAA, clamp_s16_flag(m1, &flag, 0x00800000u));
+    wrs16(g + 0xAC, clamp_s16_flag(m2, &flag, 0x00400000u));
+    wr32(g + 0xC4, rd32(g + 0xC8));
+    wr32(g + 0xC8, rd32(g + 0xCC));
+    g[0xCF] = g[0xA3];
+    g[0xCC] = clamp_u8_flag(m0, &flag, 0x00200000u);
+    g[0xCD] = clamp_u8_flag(m1, &flag, 0x00100000u);
+    g[0xCE] = clamp_u8_flag(m2, &flag, 0x00080000u);
+    wr32(g + 0x84, flag);
+}
+static inline void gte_lerp_00418780_core(uint8_t *g, uint32_t v0_va, uint32_t v1_va,
+                                          int16_t w0, int16_t w1, uint32_t out_va) {
+    wrs16(g + 0xA6, w0);
+    gte_set_ir123_sv_core(g, gptr(v0_va));
+    gte_gpf_core(g);
+    wrs16(g + 0xA6, w1);
+    gte_set_ir123_sv_core(g, gptr(v1_va));
+    gte_gpl_core(g);
+    gte_get_ir123_sv_core(g, gptr(out_va));
+}
+
+/* ---- Native GTE Lerp (0x00418780): thiscall, ret 0x14 (replaces 7 RECOMP_ICALLs) ---- */
+extern void __real_sub_00418780(void);
+void __wrap_sub_00418780(void) {
+    uint8_t *g = gptr(g_ecx);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00418780(); return; }
+    const uint8_t *sp = gptr(g_esp);
+    gte_lerp_00418780_core(g, rd32(sp + 4), rd32(sp + 8),
+                           (int16_t)rd32(sp + 12), (int16_t)rd32(sp + 16), rd32(sp + 20));
+    g_esp += 24u;
+}
+
+/* ---- cdecl CompMatrix trampoline (0x00424FC0): cdecl, 3 args ---- */
+extern void __real_sub_00424FC0(void);
+void __wrap_sub_00424FC0(void) {
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00424FC0(); return; }
+    const uint8_t *sp = gptr(g_esp);
+    g_ecx = obj;
+    g_eax = gte_comp_matrix_00415A20_core(g, rd32(sp + 4), rd32(sp + 8), rd32(sp + 12));
+    g_esp += 4u;
+}
+
+/* ---- Direct GTE vtable thunks (0x00507xxx) ---- */
+extern void __real_sub_00507440(void);
+extern void __real_sub_00507520(void);
+extern void __real_sub_00507750(void);
+extern void __real_sub_00507800(void);
+extern void __real_sub_00507BF0(void);
+extern void __real_sub_00507C50(void);
+extern void __real_sub_00507C70(void);
+extern void __real_sub_00507E30(void);
+extern void __real_sub_00507E40(void);
+extern void __real_sub_00507E50(void);
+extern void __real_sub_00507E60(void);
+extern void __real_sub_00507EA0(void);
+
+void __wrap_sub_00507440(void) { /* SetRotMatrix (vtbl+0x100) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507440(); return; }
+    g_ecx = obj;
+    gte_set_rot_core(g, gptr(rd32(gptr(g_esp + 4u))));
+    g_esp += 4u;
+}
+void __wrap_sub_00507520(void) { /* SetTrans (vtbl+0x0F0) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507520(); return; }
+    g_ecx = obj;
+    gte_set_trans_core(g, gptr(rd32(gptr(g_esp + 4u))));
+    g_esp += 4u;
+}
+void __wrap_sub_00507750(void) { /* Lerp GPF+GPL (vtbl+0x114) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507750(); return; }
+    const uint8_t *sp = gptr(g_esp);
+    g_ecx = obj;
+    gte_lerp_00418780_core(g, rd32(sp + 4), rd32(sp + 8),
+                           (int16_t)rd32(sp + 12), (int16_t)rd32(sp + 16), rd32(sp + 20));
+    g_esp += 4u;
+}
+void __wrap_sub_00507800(void) { /* CompMatrix (vtbl+0x0D0) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507800(); return; }
+    const uint8_t *sp = gptr(g_esp);
+    g_ecx = obj;
+    g_eax = gte_comp_matrix_00415A20_core(g, rd32(sp + 4), rd32(sp + 8), rd32(sp + 12));
+    g_esp += 4u;
+}
+void __wrap_sub_00507BF0(void) { /* GetIR123_sv (vtbl+0x1A8) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507BF0(); return; }
+    g_ecx = obj;
+    gte_get_ir123_sv_core(g, gptr(rd32(gptr(g_esp + 4u))));
+    g_esp += 4u;
+}
+void __wrap_sub_00507C50(void) { /* SetV012 (vtbl+0x1BC) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507C50(); return; }
+    const uint8_t *sp = gptr(g_esp);
+    g_ecx = obj;
+    gte_set_v012_core(g, gptr(rd32(sp + 4)), gptr(rd32(sp + 8)), gptr(rd32(sp + 12)));
+    g_esp += 4u;
+}
+void __wrap_sub_00507C70(void) { /* SetV012 packed (vtbl+0x1C0) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507C70(); return; }
+    g_ecx = obj;
+    gte_set_v012_packed_core(g, gptr(rd32(gptr(g_esp + 4u))));
+    g_esp += 4u;
+}
+void __wrap_sub_00507E30(void) { /* MVMVA(RT, V0, TR) (vtbl+0x224) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507E30(); return; }
+    g_ecx = obj;
+    gte_mvmva_vx_core(g, 0x88u, 1);
+    g_esp += 4u;
+}
+void __wrap_sub_00507E40(void) { /* MVMVA(RT, V0, TR) (vtbl+0x228) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507E40(); return; }
+    g_ecx = obj;
+    gte_mvmva_vx_core(g, 0x88u, 1);
+    g_esp += 4u;
+}
+void __wrap_sub_00507E50(void) { /* MVMVA(RT, V1, TR) (vtbl+0x22C) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507E50(); return; }
+    g_ecx = obj;
+    gte_mvmva_vx_core(g, 0x90u, 1);
+    g_esp += 4u;
+}
+void __wrap_sub_00507E60(void) { /* MVMVA(RT, V2, TR) (vtbl+0x230) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507E60(); return; }
+    g_ecx = obj;
+    gte_mvmva_vx_core(g, 0x98u, 1);
+    g_esp += 4u;
+}
+void __wrap_sub_00507EA0(void) { /* MVMVA(RT, IR, no TR) (vtbl+0x244) */
+    uint32_t obj = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00507EA0(); return; }
+    g_ecx = obj;
+    gte_mvmva_vx_core(g, 0xA8u, 0);
+    g_esp += 4u;
+}
+
+/* ---- 3D Ground-Clamped Vertex Transform / RTPT Loop (0x004337A0): cdecl, 4 args ---- */
+extern void __real_sub_004337A0(void);
+void __wrap_sub_004337A0(void) {
+    uint32_t obj_gte = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj_gte);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_004337A0(); return; }
+
+    const uint8_t *sp = gptr(g_esp);
+    uint32_t sxy_va     = rd32(sp + 4);
+    uint32_t sz_va      = rd32(sp + 8);
+    uint32_t mesh_va    = rd32(sp + 12);
+    uint32_t cam_mat_va = rd32(sp + 16);
+
+    const uint8_t *verts   = gptr(rd32(gptr(mesh_va)));
+    uint32_t count         = rd32(gptr(mesh_va + 8u)) >> 16;
+    const uint8_t *cam_mat = gptr(cam_mat_va);
+    const uint8_t *id_mat  = gptr(0x0051B648u);
+    uint32_t sxy_ptr = sxy_va - 12u;
+    uint32_t sz_ptr  = sz_va - 6u;
+    int32_t prev_sz0 = 0, prev_sz1 = 0, prev_sz2 = 0;
+
+    do {
+        gte_set_v012_packed_core(g, verts);
+        verts += 24;
+        count--;
+        gte_set_rot_core(g, cam_mat);
+        gte_set_trans_core(g, cam_mat);
+        uint8_t tmp[24] = {0};
+        gte_mvmva_vx_core(g, 0x88u, 1); gte_get_ir123_sv_core(g, tmp + 0);
+        gte_mvmva_vx_core(g, 0x90u, 1); gte_get_ir123_sv_core(g, tmp + 8);
+        gte_mvmva_vx_core(g, 0x98u, 1); gte_get_ir123_sv_core(g, tmp + 16);
+        if (rds16(tmp + 2)  > 0) wrs16(tmp + 2,  0);
+        if (rds16(tmp + 10) > 0) wrs16(tmp + 10, 0);
+        if (rds16(tmp + 18) > 0) wrs16(tmp + 18, 0);
+        gte_set_v012_packed_core(g, tmp);
+        gte_set_rot_core(g, id_mat);
+        gte_set_trans_core(g, id_mat);
+        gte_rtpt_core(g);
+        if (prev_sz0 > 0x7FFF) wr16(gptr(sz_ptr + 0u), 0x7FFFu);
+        if (prev_sz1 > 0x7FFF) wr16(gptr(sz_ptr + 2u), 0x7FFFu);
+        if (prev_sz2 > 0x7FFF) wr16(gptr(sz_ptr + 4u), 0x7FFFu);
+        sz_ptr  += 6u;
+        sxy_ptr += 12u;
+        gte_get_sxy012_packed_core(g, gptr(sxy_ptr));
+        prev_sz0 = (int32_t)rdu16(g + 0xBE);
+        prev_sz1 = (int32_t)rdu16(g + 0xC0);
+        prev_sz2 = (int32_t)rdu16(g + 0xC2);
+        wr16(gptr(sz_ptr + 0u), (uint16_t)prev_sz0);
+        wr16(gptr(sz_ptr + 2u), (uint16_t)prev_sz1);
+        wr16(gptr(sz_ptr + 4u), (uint16_t)prev_sz2);
+    } while (count != 0u);
+
+    if (prev_sz0 > 0x7FFF) wr16(gptr(sz_ptr + 0u), 0x7FFFu);
+    if (prev_sz1 > 0x7FFF) wr16(gptr(sz_ptr + 2u), 0x7FFFu);
+    if (prev_sz2 > 0x7FFF) wr16(gptr(sz_ptr + 4u), 0x7FFFu);
+    g_esp += 4u;
+}
+
+/* ---- 3D Model Bone Vertex Transform Loop (0x00433C10): cdecl, 4 args ---- */
+extern void __real_sub_00433C10(void);
+void __wrap_sub_00433C10(void) {
+    uint32_t obj_gte = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj_gte);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00433C10(); return; }
+
+    const uint8_t *sp = gptr(g_esp);
+    uint32_t sxy_va    = rd32(sp + 4);
+    uint32_t sz_va     = rd32(sp + 8);
+    uint32_t ctx_va    = rd32(sp + 12);
+    uint32_t stream_va = rd32(sp + 16);
+
+    const uint8_t *ctx    = gptr(ctx_va);
+    uint32_t model_va     = rd32(ctx + 0x00);
+    uint32_t mesh_va      = rd32(ctx + 0x04);
+    uint32_t cam_mat_va   = rd32(ctx + 0x08);
+    uint32_t tmp_mat_va   = rd32(ctx + 0x0C);
+    uint32_t tmp_vec_va   = rd32(ctx + 0x10);
+    uint32_t bones_va     = rd32(gptr(model_va + 0x108u));
+    uint32_t offsets_va   = rd32(gptr(model_va + 0x11Cu));
+    const uint8_t *verts  = gptr(rd32(gptr(mesh_va)));
+    uint8_t *sxy          = gptr(sxy_va);
+    uint8_t *tmp_mat      = gptr(tmp_mat_va);
+    uint8_t *tmp_vec      = gptr(tmp_vec_va);
+    const uint8_t *stream = gptr(stream_va);
+
+    int32_t prev_sz0 = 0, prev_sz1 = 0, prev_sz2 = 0;
+    uint32_t prev_p0 = 0, prev_p1 = 0, prev_p2 = 0;
+
+    do {
+        uint32_t bone = stream[0];
+        uint32_t bone_mat_va = bones_va + bone * 0xBCu + 0x40u;
+        gte_comp_matrix_00415A20_core(g, cam_mat_va, bone_mat_va, tmp_mat_va);
+        const uint8_t *off_p = gptr(offsets_va + bone * 6u);
+        wrs32(tmp_vec + 0, (int32_t)rds16(off_p + 0));
+        wrs32(tmp_vec + 4, (int32_t)rds16(off_p + 2));
+        wrs32(tmp_vec + 8, (int32_t)rds16(off_p + 4));
+        gte_set_rot_core(g, tmp_mat);
+        gte_set_trans_core(g, tmp_mat);
+        gte_set_v0_i32_core(g, tmp_vec);
+        gte_mvmva_vx_core(g, 0x88u, 1);
+        gte_get_mac123_core(g, tmp_mat + 0x14);
+        gte_set_trans_core(g, tmp_mat);
+        uint32_t n = stream[1];
+        stream += 2;
+        do {
+            uint32_t i0 = stream[0], i1 = stream[1], i2 = stream[2];
+            stream += 3;
+            gte_set_v012_core(g, verts + i0 * 8u, verts + i1 * 8u, verts + i2 * 8u);
+            gte_rtpt_core(g);
+            if (prev_sz0 > 0x7FFF) wr16(gptr(prev_p0), 0x7FFFu);
+            if (prev_sz1 > 0x7FFF) wr16(gptr(prev_p1), 0x7FFFu);
+            if (prev_sz2 > 0x7FFF) wr16(gptr(prev_p2), 0x7FFFu);
+            prev_p0 = sz_va + i0 * 2u;
+            prev_p1 = sz_va + i1 * 2u;
+            prev_p2 = sz_va + i2 * 2u;
+            gte_get_sxy012_core(g, sxy + i0 * 4u, sxy + i1 * 4u, sxy + i2 * 4u);
+            prev_sz0 = (int32_t)rdu16(g + 0xBE);
+            prev_sz1 = (int32_t)rdu16(g + 0xC0);
+            prev_sz2 = (int32_t)rdu16(g + 0xC2);
+            wr16(gptr(prev_p0), (uint16_t)prev_sz0);
+            wr16(gptr(prev_p1), (uint16_t)prev_sz1);
+            wr16(gptr(prev_p2), (uint16_t)prev_sz2);
+            n--;
+        } while (n != 0u);
+    } while (stream[0] != 0xFFu);
+
+    if (prev_sz0 > 0x7FFF) wr16(gptr(prev_p0), 0x7FFFu);
+    if (prev_sz1 > 0x7FFF) wr16(gptr(prev_p1), 0x7FFFu);
+    if (prev_sz2 > 0x7FFF) wr16(gptr(prev_p2), 0x7FFFu);
+    g_esp += 4u;
+}
+
+/* ---- 3D Model Bone-Blended Skinning Vertex Loop (0x00434070 / 0x004351A0): cdecl, 4 args ---- */
+static inline void skin_blend_verts_core(uint8_t *g, uint32_t sxy_va, uint32_t sz_va,
+                                         uint32_t ctx_va, uint32_t stream_va, int clamp_y0) {
+    const uint8_t *ctx    = gptr(ctx_va);
+    uint32_t model_va     = rd32(ctx + 0x00);
+    uint32_t mesh_va      = rd32(ctx + 0x04);
+    uint32_t cam_mat_va   = rd32(ctx + 0x08);
+    uint32_t tmp_mat_va   = rd32(ctx + 0x0C);
+    uint32_t tmp_vec_va   = rd32(ctx + 0x10);
+    uint32_t bones_va     = rd32(gptr(model_va + 0x108u));
+    uint32_t offsets_va   = rd32(gptr(model_va + 0x11Cu));
+    const uint8_t *verts  = gptr(rd32(gptr(mesh_va)));
+    const uint8_t *cam_mat = gptr(cam_mat_va);
+    uint8_t *tmp_mat      = gptr(tmp_mat_va);
+    uint8_t *tmp_vec      = gptr(tmp_vec_va);
+    uint8_t *sxy          = gptr(sxy_va);
+    uint8_t *sz           = gptr(sz_va);
+    const uint8_t *stream = gptr(stream_va);
+
+    do {
+        uint32_t b0 = stream[0];
+        const uint8_t *bm0 = gptr(bones_va + b0 * 0xBCu + 0x40u);
+        gte_set_rot_core(g, bm0);
+        gte_set_trans_core(g, bm0);
+        const uint8_t *off0 = gptr(offsets_va + b0 * 6u);
+        wrs32(tmp_vec + 0, (int32_t)rds16(off0 + 0));
+        wrs32(tmp_vec + 4, (int32_t)rds16(off0 + 2));
+        wrs32(tmp_vec + 8, (int32_t)rds16(off0 + 4));
+        gte_set_v0_i32_core(g, tmp_vec);
+        gte_mvmva_vx_core(g, 0x88u, 1);
+        gte_get_mac123_core(g, tmp_mat + 0x14);
+        gte_set_trans_core(g, tmp_mat);
+
+        uint32_t i0 = stream[2], i1 = stream[4], i2 = stream[6];
+        gte_set_v012_core(g, verts + i0 * 8u, verts + i1 * 8u, verts + i2 * 8u);
+        gte_mvmva_vx_core(g, 0x88u, 1); gte_get_ir123_sv_core(g, gptr(0x00A4ABA0u));
+        gte_mvmva_vx_core(g, 0x90u, 1); gte_get_ir123_sv_core(g, gptr(0x00A4ABA8u));
+        gte_mvmva_vx_core(g, 0x98u, 1); gte_get_ir123_sv_core(g, gptr(0x00A4ABB0u));
+
+        uint32_t b1 = stream[1];
+        const uint8_t *bm1 = gptr(bones_va + b1 * 0xBCu + 0x40u);
+        gte_set_rot_core(g, bm1);
+        gte_set_trans_core(g, bm1);
+        const uint8_t *off1 = gptr(offsets_va + b1 * 6u);
+        wrs32(tmp_vec + 0, (int32_t)rds16(off1 + 0));
+        wrs32(tmp_vec + 4, (int32_t)rds16(off1 + 2));
+        wrs32(tmp_vec + 8, (int32_t)rds16(off1 + 4));
+        gte_set_v0_i32_core(g, tmp_vec);
+        gte_mvmva_vx_core(g, 0x88u, 1);
+        gte_get_mac123_core(g, tmp_mat + 0x14);
+        gte_set_trans_core(g, tmp_mat);
+
+        int16_t w0 = (int16_t)((uint32_t)stream[3] << 5);
+        int16_t w1 = (int16_t)((uint32_t)stream[5] << 5);
+        int16_t w2 = (int16_t)((uint32_t)stream[7] << 5);
+        /* SetV0 preserves V1/V2 already loaded from bm0 pass */
+        gte_set_v0_core(g, verts + i0 * 8u);
+        gte_mvmva_vx_core(g, 0x88u, 1); gte_get_ir123_sv_core(g, gptr(0x00A4ABB8u));
+        gte_mvmva_vx_core(g, 0x90u, 1); gte_get_ir123_sv_core(g, gptr(0x00A4ABC0u));
+        gte_mvmva_vx_core(g, 0x98u, 1); gte_get_ir123_sv_core(g, gptr(0x00A4ABC8u));
+
+        gte_lerp_00418780_core(g, 0x00A4ABA0u, 0x00A4ABB8u, (int16_t)(0x1000 - w0), w0, 0x00A4ABA0u);
+        gte_lerp_00418780_core(g, 0x00A4ABA8u, 0x00A4ABC0u, (int16_t)(0x1000 - w1), w1, 0x00A4ABA8u);
+        gte_lerp_00418780_core(g, 0x00A4ABB0u, 0x00A4ABC8u, (int16_t)(0x1000 - w2), w2, 0x00A4ABB0u);
+
+        if (clamp_y0) {
+            if (rds16(gptr(0x00A4ABA2u)) > 0) wrs16(gptr(0x00A4ABA2u), 0);
+            if (rds16(gptr(0x00A4ABAAu)) > 0) wrs16(gptr(0x00A4ABAAu), 0);
+            if (rds16(gptr(0x00A4ABB2u)) > 0) wrs16(gptr(0x00A4ABB2u), 0);
+        }
+
+        gte_set_rot_core(g, cam_mat);
+        gte_set_trans_core(g, cam_mat);
+        gte_set_v012_packed_core(g, gptr(0x00A4ABA0u));
+        gte_rtpt_core(g);
+        stream += 8;
+        gte_get_sxy012_core(g, sxy + i0 * 4u, sxy + i1 * 4u, sxy + i2 * 4u);
+        uint16_t z0 = rdu16(g + 0xBE), z1 = rdu16(g + 0xC0), z2 = rdu16(g + 0xC2);
+        wr16(sz + i0 * 2u, z0 > 0x7FFFu ? 0x7FFFu : z0);
+        wr16(sz + i1 * 2u, z1 > 0x7FFFu ? 0x7FFFu : z1);
+        wr16(sz + i2 * 2u, z2 > 0x7FFFu ? 0x7FFFu : z2);
+    } while (stream[0] != 0xFFu);
+}
+
+extern void __real_sub_00434070(void);
+void __wrap_sub_00434070(void) {
+    uint32_t obj_gte = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj_gte);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00434070(); return; }
+    const uint8_t *sp = gptr(g_esp);
+    skin_blend_verts_core(g, rd32(sp + 4), rd32(sp + 8), rd32(sp + 12), rd32(sp + 16), 0);
+    g_esp += 4u;
+}
+
+extern void __real_sub_004351A0(void);
+void __wrap_sub_004351A0(void) {
+    uint32_t obj_gte = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj_gte);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_004351A0(); return; }
+    const uint8_t *sp = gptr(g_esp);
+    skin_blend_verts_core(g, rd32(sp + 4), rd32(sp + 8), rd32(sp + 12), rd32(sp + 16), 1);
+    g_esp += 4u;
+}
+
+/* ---- 3D Model Bone Normal Lighting Loop (0x00434360): cdecl, 4 args ---- */
+extern void __real_sub_00434360(void);
+void __wrap_sub_00434360(void) {
+    uint32_t obj_gte = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj_gte);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00434360(); return; }
+
+    const uint8_t *sp = gptr(g_esp);
+    uint32_t rgb_va    = rd32(sp + 4);
+    uint32_t mat_va    = rd32(sp + 8);
+    uint32_t ctx_va    = rd32(sp + 12);
+    uint32_t stream_va = rd32(sp + 16);
+
+    const uint8_t *ctx     = gptr(ctx_va);
+    uint32_t model_va      = rd32(ctx + 0x00);
+    uint32_t mesh_va       = rd32(ctx + 0x04);
+    uint32_t bones_va      = rd32(gptr(model_va + 0x108u));
+    const uint8_t *normals = gptr(rd32(gptr(mesh_va + 0x04u)));
+    uint8_t *rgb           = gptr(rgb_va);
+    const uint8_t *stream  = gptr(stream_va);
+
+    gte_set_rgb_core(g, gptr(mat_va + 0x68u));
+    gte_set_rot_core(g, gptr(0x0051B608u));
+
+    do {
+        uint32_t bone = stream[0];
+        const uint8_t *bm = gptr(bones_va + bone * 0xBCu + 0x40u);
+        uint8_t lmat[18];
+        gte_set_ir123_col_core(g, bm + 0); gte_mvmva_vx_core(g, 0xA8u, 0); gte_get_ir123_col_core(g, lmat + 0);
+        gte_set_ir123_col_core(g, bm + 2); gte_mvmva_vx_core(g, 0xA8u, 0); gte_get_ir123_col_core(g, lmat + 2);
+        gte_set_ir123_col_core(g, bm + 4); gte_mvmva_vx_core(g, 0xA8u, 0); gte_get_ir123_col_core(g, lmat + 4);
+        gte_set_light_core(g, lmat);
+        uint32_t n = stream[1];
+        stream += 2;
+        do {
+            uint32_t i0 = stream[0], i1 = stream[1], i2 = stream[2];
+            stream += 3;
+            gte_set_v012_core(g, normals + i0 * 8u, normals + i1 * 8u, normals + i2 * 8u);
+            gte_ncct_core(g);
+            gte_get_rgb012_core(g, rgb + i0 * 4u, rgb + i1 * 4u, rgb + i2 * 4u);
+            n--;
+        } while (n != 0u);
+    } while (stream[0] != 0xFFu);
+
+    g_esp += 4u;
+}
+
+/* ---- 3D Model Bone-Blended Normal Lighting Loop (0x00434730): cdecl, 4 args ---- */
+extern void __real_sub_00434730(void);
+void __wrap_sub_00434730(void) {
+    uint32_t obj_gte = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj_gte);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00434730(); return; }
+
+    const uint8_t *sp = gptr(g_esp);
+    uint32_t rgb_va    = rd32(sp + 4);
+    uint32_t ctx_va    = rd32(sp + 12);
+    uint32_t stream_va = rd32(sp + 16);
+
+    const uint8_t *ctx     = gptr(ctx_va);
+    uint32_t model_va      = rd32(ctx + 0x00);
+    uint32_t mesh_va       = rd32(ctx + 0x04);
+    uint32_t bones_va      = rd32(gptr(model_va + 0x108u));
+    const uint8_t *normals = gptr(rd32(gptr(mesh_va + 0x04u)));
+    uint8_t *rgb           = gptr(rgb_va);
+    const uint8_t *stream  = gptr(stream_va);
+
+    gte_set_light_core(g, gptr(0x0051B608u));
+
+    do {
+        uint32_t b0 = stream[0], b1 = stream[1];
+        uint32_t i0 = stream[2], i1 = stream[4], i2 = stream[6];
+        int16_t w0 = (int16_t)((uint32_t)stream[3] << 5);
+        int16_t w1 = (int16_t)((uint32_t)stream[5] << 5);
+        int16_t w2 = (int16_t)((uint32_t)stream[7] << 5);
+
+        gte_set_rot_core(g, gptr(bones_va + b0 * 0xBCu + 0x40u));
+        gte_set_v012_core(g, normals + i0 * 8u, normals + i1 * 8u, normals + i2 * 8u);
+        gte_mvmva_vx_core(g, 0x88u, 0); gte_get_ir123_sv_core(g, gptr(0x00A4ABA0u));
+        gte_mvmva_vx_core(g, 0x90u, 0); gte_get_ir123_sv_core(g, gptr(0x00A4ABA8u));
+        gte_mvmva_vx_core(g, 0x98u, 0); gte_get_ir123_sv_core(g, gptr(0x00A4ABB0u));
+
+        gte_set_rot_core(g, gptr(bones_va + b1 * 0xBCu + 0x40u));
+        /* SetV0 preserves V1/V2 already loaded from b0 pass */
+        gte_set_v0_core(g, normals + i0 * 8u);
+        gte_mvmva_vx_core(g, 0x88u, 0); gte_get_ir123_sv_core(g, gptr(0x00A4ABB8u));
+        gte_mvmva_vx_core(g, 0x90u, 0); gte_get_ir123_sv_core(g, gptr(0x00A4ABC0u));
+        gte_mvmva_vx_core(g, 0x98u, 0); gte_get_ir123_sv_core(g, gptr(0x00A4ABC8u));
+
+        gte_lerp_00418780_core(g, 0x00A4ABA0u, 0x00A4ABB8u, (int16_t)(0x1000 - w0), w0, 0x00A4ABA0u);
+        gte_lerp_00418780_core(g, 0x00A4ABA8u, 0x00A4ABC0u, (int16_t)(0x1000 - w1), w1, 0x00A4ABA8u);
+        gte_lerp_00418780_core(g, 0x00A4ABB0u, 0x00A4ABC8u, (int16_t)(0x1000 - w2), w2, 0x00A4ABB0u);
+
+        gte_set_v012_packed_core(g, gptr(0x00A4ABA0u));
+        stream += 8;
+        gte_ncct_core(g);
+        gte_get_rgb012_core(g, rgb + i0 * 4u, rgb + i1 * 4u, rgb + i2 * 4u);
+    } while (stream[0] != 0xFFu);
+
+    g_esp += 4u;
+}
+
+/* ---- 3D Model Textured Quad Packet Builder (0x00434AA0): cdecl, 4 args ---- */
+extern void __real_sub_00434AA0(void);
+void __wrap_sub_00434AA0(void) {
+    uint32_t obj_gte = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj_gte);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00434AA0(); return; }
+
+    const uint8_t *sp = gptr(g_esp);
+    uint32_t arg0   = rd32(sp + 4);
+    uint32_t out_va = rd32(sp + 8);
+    uint32_t sxy_va = rd32(sp + 12);
+    uint32_t sz_va  = rd32(sp + 16);
+
+    const uint8_t *a0 = gptr(arg0);
+    uint32_t mesh_va  = rd32(a0 + 0x00);
+    uint32_t count    = rd32(gptr(mesh_va + 0x14u)) >> 16;
+    if (count == 0u) {
+        g_eax = out_va;
+        g_esp += 4u;
+        return;
+    }
+
+    const uint8_t *poly = gptr(rd32(gptr(mesh_va + 0x10u)));
+    uint8_t *ot         = gptr(rd32(a0 + 0x08u));
+    const uint32_t *rgb = (const uint32_t *)(const void *)gptr(rd32(a0 + 0x0Cu));
+    const uint32_t *sxy = (const uint32_t *)(const void *)gptr(sxy_va);
+    const int16_t  *sz  = (const int16_t  *)(const void *)gptr(sz_va);
+
+    do {
+        uint32_t w0 = rd32(poly + 0x08);
+        uint32_t w1 = rd32(poly + 0x0C);
+        int32_t i0 = (int32_t)((w0 >> 16) & 0xFFu);
+        int32_t i1 = (int32_t)w0 >> 24;
+        int32_t i2 = (int32_t)((w1 >> 16) & 0xFFu);
+        int32_t i3 = (int32_t)w1 >> 24;
+
+        wr32(g + 0xB0, sxy[i0]);
+        wr32(g + 0xB4, sxy[i1]);
+        wr32(g + 0xB8, sxy[i2]);
+
+        if (gte_nclip_core(g) > 0) {
+            int32_t zsum = (int32_t)sz[i3] + (int32_t)sz[i2] + (int32_t)sz[i1] + (int32_t)sz[i0];
+            uint8_t *out = gptr(out_va);
+            wr32(out + 0x2C, sxy[i3]);
+            wr32(out + 0x04, rgb[i0] | 0x3C000000u);
+            wr32(out + 0x10, rgb[i1]);
+            wr32(out + 0x1C, rgb[i2]);
+            wr32(out + 0x28, rgb[i3]);
+            wr32(out + 0x0C, rd32(poly + 0x00));
+            wr32(out + 0x18, rd32(poly + 0x04));
+            wr32(out + 0x24, w0);
+            wr32(out + 0x30, w1);
+            gte_get_sxy012_poly_core(g, out);
+            if ((int32_t)(zsum & 0xFFFFFF80u) > 0x20000) zsum = 0x1FF80;
+            uint32_t ot_off = (uint32_t)(zsum >> 7) * 4u;
+            uint32_t old = rd32(ot + ot_off);
+            wr32(ot + ot_off, out_va & 0xFFFFFFFCu);
+            wr32(out + 0x00, old | 3u);
+            out_va += 0x68u;
+        }
+        poly += 0x10;
+        count--;
+    } while (count != 0u);
+
+    g_eax = out_va;
+    g_esp += 4u;
+}
+
+/* ---- 3D Model Ground-Clamped Bone Vertex Loop (0x00434C20): cdecl, 4 args ---- */
+extern void __real_sub_00434C20(void);
+void __wrap_sub_00434C20(void) {
+    uint32_t obj_gte = rd32(gptr(0x5339A8u));
+    uint8_t *g = gptr(obj_gte);
+    if (__builtin_expect(rd32(g) != GTE_VTBL_VA, 0)) { __real_sub_00434C20(); return; }
+
+    const uint8_t *sp = gptr(g_esp);
+    uint32_t sxy_va    = rd32(sp + 4);
+    uint32_t sz_va     = rd32(sp + 8);
+    uint32_t ctx_va    = rd32(sp + 12);
+    uint32_t stream_va = rd32(sp + 16);
+
+    const uint8_t *ctx     = gptr(ctx_va);
+    uint32_t model_va      = rd32(ctx + 0x00);
+    uint32_t mesh_va       = rd32(ctx + 0x04);
+    uint32_t cam_mat_va    = rd32(ctx + 0x08);
+    uint32_t tmp_mat_va    = rd32(ctx + 0x0C);
+    uint32_t tmp_vec_va    = rd32(ctx + 0x10);
+    uint32_t bones_va      = rd32(gptr(model_va + 0x108u));
+    uint32_t offsets_va    = rd32(gptr(model_va + 0x11Cu));
+    const uint8_t *verts   = gptr(rd32(gptr(mesh_va)));
+    const uint8_t *cam_mat = gptr(cam_mat_va);
+    uint8_t *tmp_mat       = gptr(tmp_mat_va);
+    uint8_t *tmp_vec       = gptr(tmp_vec_va);
+    uint8_t *sxy           = gptr(sxy_va);
+    const uint8_t *stream  = gptr(stream_va);
+
+    int32_t prev_sz0 = 0, prev_sz1 = 0, prev_sz2 = 0;
+    uint32_t prev_p0 = 0, prev_p1 = 0, prev_p2 = 0;
+
+    do {
+        uint32_t bone = stream[0];
+        memcpy(tmp_mat, gptr(bones_va + bone * 0xBCu + 0x40u), 32);
+        gte_set_rot_core(g, tmp_mat);
+        gte_set_trans_core(g, tmp_mat);
+        const uint8_t *off_p = gptr(offsets_va + bone * 6u);
+        wrs32(tmp_vec + 0, (int32_t)rds16(off_p + 0));
+        wrs32(tmp_vec + 4, (int32_t)rds16(off_p + 2));
+        wrs32(tmp_vec + 8, (int32_t)rds16(off_p + 4));
+        gte_set_v0_i32_core(g, tmp_vec);
+        gte_mvmva_vx_core(g, 0x88u, 1);
+        gte_get_mac123_core(g, tmp_mat + 0x14);
+        uint32_t n = stream[1];
+        stream += 2;
+        do {
+            uint32_t i0 = stream[0], i1 = stream[1], i2 = stream[2];
+            stream += 3;
+            gte_set_rot_core(g, tmp_mat);
+            gte_set_trans_core(g, tmp_mat);
+            gte_set_v012_core(g, verts + i0 * 8u, verts + i1 * 8u, verts + i2 * 8u);
+            uint8_t tmp[24] = {0};
+            gte_mvmva_vx_core(g, 0x88u, 1); gte_get_ir123_sv_core(g, tmp + 0);
+            gte_mvmva_vx_core(g, 0x90u, 1); gte_get_ir123_sv_core(g, tmp + 8);
+            gte_mvmva_vx_core(g, 0x98u, 1); gte_get_ir123_sv_core(g, tmp + 16);
+            if (rds16(tmp + 2)  > 0) wrs16(tmp + 2,  0);
+            if (rds16(tmp + 10) > 0) wrs16(tmp + 10, 0);
+            if (rds16(tmp + 18) > 0) wrs16(tmp + 18, 0);
+            gte_set_v012_packed_core(g, tmp);
+            gte_set_rot_core(g, cam_mat);
+            gte_set_trans_core(g, cam_mat);
+            gte_rtpt_core(g);
+            if (prev_sz0 > 0x7FFF) wr16(gptr(prev_p0), 0x7FFFu);
+            if (prev_sz1 > 0x7FFF) wr16(gptr(prev_p1), 0x7FFFu);
+            if (prev_sz2 > 0x7FFF) wr16(gptr(prev_p2), 0x7FFFu);
+            prev_p0 = sz_va + i0 * 2u;
+            prev_p1 = sz_va + i1 * 2u;
+            prev_p2 = sz_va + i2 * 2u;
+            gte_get_sxy012_core(g, sxy + i0 * 4u, sxy + i1 * 4u, sxy + i2 * 4u);
+            prev_sz0 = (int32_t)rdu16(g + 0xBE);
+            prev_sz1 = (int32_t)rdu16(g + 0xC0);
+            prev_sz2 = (int32_t)rdu16(g + 0xC2);
+            wr16(gptr(prev_p0), (uint16_t)prev_sz0);
+            wr16(gptr(prev_p1), (uint16_t)prev_sz1);
+            wr16(gptr(prev_p2), (uint16_t)prev_sz2);
+            n--;
+        } while (n != 0u);
+    } while (stream[0] != 0xFFu);
+
+    if (prev_sz0 > 0x7FFF) wr16(gptr(prev_p0), 0x7FFFu);
+    if (prev_sz1 > 0x7FFF) wr16(gptr(prev_p1), 0x7FFFu);
+    if (prev_sz2 > 0x7FFF) wr16(gptr(prev_p2), 0x7FFFu);
+    g_esp += 4u;
 }
 
 /* ---- 3D Model Vertex Transform / RTPT Loop (0x00431800): cdecl, 3 args ---- */
@@ -2207,12 +2991,308 @@ void __wrap_sub_0040A5D0(void) {
 }
 
 /* ---- PS1 Ordering Table Command-Buffer Renderer Loop (0x0040B710): thiscall ---- */
-extern void sub_0040F160(void);
+extern uint32_t g_cur_func;
 extern void sub_0040B1A0(void);
 extern void sub_00412650(void);
 extern void sub_004126E0(void);
 extern void sub_00412690(void);
 extern void sub_00410D40(void);
+
+/* ---- OT Entry Age Loop (0x0040F160): thiscall ---- */
+static inline void ot_age_0040F160_core(uint32_t self_va) {
+    uint8_t *self = gptr(self_va);
+    int32_t n = rds32(self + 0x4518u);
+    if (n <= 0) return;
+    uint8_t *arr = gptr(rd32(self + 0x4514u));
+    for (int32_t i = 0; i < n; i++) {
+        uint8_t *p = arr + (uint32_t)i * 8u;
+        wr32(p, rd32(p) + 1u);
+    }
+}
+
+void __wrap_sub_0040F160(void) {
+    ot_age_0040F160_core(g_ecx);
+    g_esp += 4u;
+}
+
+/* ---- D3D6 Untextured Vertex Staging Buffer Append (0x004126E0): thiscall, ret 0xc ---- */
+static inline void d3d_stage_untex_004126E0_core(uint32_t self_va, uint32_t verts_va,
+                                                 int32_t nverts, uint32_t flags) {
+    uint8_t *self = gptr(self_va);
+    if (rd32(self + 0x8158u) != 0u) flags |= 1u;
+
+    uint32_t mode = flags & 0x70u;
+    if ((mode == 0x20u || mode == 0x30u) && nverts > 0) {
+        uint8_t *verts = gptr(verts_va);
+        uint32_t c0 = rd32(verts + 0x10u);
+        uint32_t ch = c0 & 0xFFu;
+        if (((c0 >> 16) & 0xFFu) == ch && ((c0 >> 8) & 0xFFu) == ch) {
+            int same = 1;
+            for (int32_t i = 1; i < nverts; i++) {
+                if (rd32(verts + 0x10u + (uint32_t)i * 0x18u) != c0) { same = 0; break; }
+            }
+            if (same) {
+                uint32_t a = ((c0 >> 24) * ch) / 255u;
+                uint32_t nc = (mode == 0x20u) ? ((a << 24) | 0x00FFFFFFu) : (a << 24);
+                for (int32_t i = 0; i < nverts; i++) {
+                    wr32(verts + 0x10u + (uint32_t)i * 0x18u, nc);
+                }
+                flags &= 0xFFFFFF8Fu;
+            }
+        }
+    }
+
+    if (rd32(self + 0x8154u) != 0u) {
+        uint32_t m = flags & 0x70u;
+        if (m == 0u) flags = (flags & 0xFFFFFF9Fu) | 0x10u;
+        else if (m != 0x10u) return;
+    }
+
+    int32_t ntris = nverts - 2;
+    if (rd32(self + 0x8084u) != 1u || rd32(self + 0x8094u) != flags ||
+        (int32_t)rd32(self + 0x8088u) + ntris * 3 > 0x400) {
+        d3d_flush_00412D50_core(self_va);
+        wr32(self + 0x8084u, 1u);
+        wr32(self + 0x8088u, 0u);
+        wr32(self + 0x8094u, flags);
+        wr32(self + 0x808Cu, rd32(self + 0x80BCu));
+    }
+
+    if (rd32(self + 0x80B0u) == 1u) {
+        const uint8_t *verts = gptr(verts_va);
+        for (int32_t i = 0; i < nverts; i++) {
+            if (rd32(verts + 0x14u + (uint32_t)i * 0x18u) != 0u) {
+                wr32(self + 0x80B0u, 2u);
+                break;
+            }
+        }
+    }
+
+    const uint8_t *src_base = gptr(verts_va);
+    for (int32_t t = 0; t < ntris; t++) {
+        uint32_t cur = rd32(self + 0x8088u);
+        uint8_t *dst = self + 0x04u + (cur << 5);
+        const uint8_t *src = src_base + (uint32_t)t * 0x18u;
+        for (int k = 0; k < 3; k++) {
+            wr32(dst + 0x00, rd32(src + 0x00));
+            wr32(dst + 0x04, rd32(src + 0x04));
+            wr32(dst + 0x08, rd32(src + 0x08));
+            wr32(dst + 0x0C, rd32(src + 0x0C));
+            wr32(dst + 0x10, rd32(src + 0x10));
+            wr32(dst + 0x14, rd32(src + 0x14));
+            wr32(dst + 0x18, 0x3F000000u);
+            wr32(dst + 0x1C, 0x3F000000u);
+            src += 0x18;
+            dst += 0x20;
+        }
+        wr32(self + 0x8088u, cur + 3u);
+        wr32(self + 0x816Cu, rd32(self + 0x816Cu) + 1u);
+    }
+}
+
+/* ---- OT Line Geometry Builder (0x0040D760): thiscall, ret 0x1c ---- */
+static void ot_line_0040D760_core(uint32_t self_va, int32_t ix0, int32_t iy0, uint32_t c0,
+                                  int32_t ix1, int32_t iy1, uint32_t c1, uint32_t flags) {
+    uint8_t *self = gptr(self_va);
+    float sx, sy;
+    memcpy(&sx, self + 0x84D4, 4);
+    memcpy(&sy, self + 0x84D8, 4);
+
+    float fx0, fy0, fx1, fy1;
+    uint32_t col0, col1;
+    if (ix0 <= ix1) {
+        fx0 = (float)ix0 * sx; fy0 = (float)iy0 * sy; col0 = c0;
+        fx1 = (float)ix1 * sx; fy1 = (float)iy1 * sy; col1 = c1;
+    } else {
+        fx0 = (float)ix1 * sx; fy0 = (float)iy1 * sy; col0 = c1;
+        fx1 = (float)ix0 * sx; fy1 = (float)iy0 * sy; col1 = c0;
+    }
+
+    if (ix0 == ix1) {
+        if (fy0 < fy1) fy1 += sy;
+        else           fy0 += sy;
+        float x1p = fx0 + sx;
+        memcpy(self + 0x82CC, &fx0, 4); memcpy(self + 0x82D0, &fy1, 4); wr32(self + 0x82DC, col0);
+        memcpy(self + 0x82E4, &x1p, 4); memcpy(self + 0x82E8, &fy1, 4); wr32(self + 0x82F4, col0);
+        memcpy(self + 0x82FC, &fx0, 4); memcpy(self + 0x8300, &fy0, 4); wr32(self + 0x830C, col1);
+        memcpy(self + 0x8314, &x1p, 4); memcpy(self + 0x8318, &fy0, 4); wr32(self + 0x8324, col1);
+        d3d_stage_untex_004126E0_core(self_va + 0x84u, self_va + 0x82CCu, 4, flags);
+        return;
+    }
+
+    if (iy0 == iy1) {
+        float x1p = fx1 + sx;
+        float y0p = fy0 + sy;
+        memcpy(self + 0x82CC, &fx0, 4); memcpy(self + 0x82D0, &fy0, 4); wr32(self + 0x82DC, col0);
+        memcpy(self + 0x82E4, &x1p, 4); memcpy(self + 0x82E8, &fy0, 4); wr32(self + 0x82F4, col1);
+        memcpy(self + 0x82FC, &fx0, 4); memcpy(self + 0x8300, &y0p, 4); wr32(self + 0x830C, col0);
+        memcpy(self + 0x8314, &x1p, 4); memcpy(self + 0x8318, &y0p, 4); wr32(self + 0x8324, col1);
+        d3d_stage_untex_004126E0_core(self_va + 0x84u, self_va + 0x82CCu, 4, flags);
+        return;
+    }
+
+    wr32(self + 0x82DC, col0); wr32(self + 0x82F4, col0); wr32(self + 0x830C, col0);
+    wr32(self + 0x8324, col1); wr32(self + 0x833C, col1); wr32(self + 0x8354, col1);
+    float x0p = fx0 + sx, y0p = fy0 + sy;
+    float x1p = fx1 + sx, y1p = fy1 + sy;
+    if (fy0 < fy1) {
+        memcpy(self + 0x82CC, &fx0, 4); memcpy(self + 0x82D0, &fy0, 4);
+        memcpy(self + 0x82E4, &x0p, 4); memcpy(self + 0x82E8, &fy0, 4);
+        memcpy(self + 0x82FC, &fx0, 4); memcpy(self + 0x8300, &y0p, 4);
+        memcpy(self + 0x8314, &x1p, 4); memcpy(self + 0x8318, &fy1, 4);
+        memcpy(self + 0x832C, &fx1, 4); memcpy(self + 0x8330, &y1p, 4);
+        memcpy(self + 0x8344, &x1p, 4); memcpy(self + 0x8348, &y1p, 4);
+    } else {
+        memcpy(self + 0x82CC, &fx0, 4); memcpy(self + 0x82D0, &y0p, 4);
+        memcpy(self + 0x82E4, &fx0, 4); memcpy(self + 0x82E8, &fy0, 4);
+        memcpy(self + 0x82FC, &x0p, 4); memcpy(self + 0x8300, &y0p, 4);
+        memcpy(self + 0x8314, &fx1, 4); memcpy(self + 0x8318, &fy1, 4);
+        memcpy(self + 0x832C, &x1p, 4); memcpy(self + 0x8330, &y1p, 4);
+        memcpy(self + 0x8344, &x1p, 4); memcpy(self + 0x8348, &fy1, 4);
+    }
+    d3d_stage_untex_004126E0_core(self_va + 0x84u, self_va + 0x82CCu, 6, flags);
+}
+
+/* ---- OT Gouraud Line Packet Handler (0x0040DB10): thiscall, ret 8 ---- */
+static void ot_line_pkt_0040DB10_core(uint32_t self_va, uint32_t pkt_va, uint32_t tpage) {
+    const uint8_t *pkt = gptr(pkt_va);
+    uint32_t flags = 0u, alpha = 0xFF000000u;
+    if (pkt[7] & 2u) {
+        switch ((tpage >> 5) & 3u) {
+        case 1u: flags = 0x20u; break;
+        case 2u: flags = 0x30u; break;
+        case 3u: flags = 0x20u; alpha = 0x40000000u; break;
+        default: alpha = 0x80000000u; break;
+        }
+    }
+    uint32_t c0 = alpha | ((uint32_t)pkt[4] << 16) | ((uint32_t)pkt[5] << 8) | (uint32_t)pkt[6];
+    uint32_t c1 = alpha | ((uint32_t)pkt[12] << 16) | ((uint32_t)pkt[13] << 8) | (uint32_t)pkt[14];
+    int32_t x0 = (int32_t)rds16(pkt + 0x08);
+    int32_t y0 = (int32_t)rds16(pkt + 0x0A);
+    int32_t x1 = (int32_t)rds16(pkt + 0x10);
+    int32_t y1 = (int32_t)rds16(pkt + 0x12);
+
+    uint32_t vtbl = rd32(gptr(self_va));
+    uint32_t fn = rd32(gptr(vtbl + 0x164u));
+    if (__builtin_expect(fn == 0x0040D760u, 1)) {
+        ot_line_0040D760_core(self_va, x0, y0, c0, x1, y1, c1, flags);
+    } else {
+        recomp_func_t f = recomp_resolve(fn);
+        if (f) {
+            g_esp -= 32u;
+            wr32(gptr(g_esp + 0u), RECOMP_RETADDR);
+            wrs32(gptr(g_esp + 4u), x0);
+            wrs32(gptr(g_esp + 8u), y0);
+            wr32(gptr(g_esp + 12u), c0);
+            wrs32(gptr(g_esp + 16u), x1);
+            wrs32(gptr(g_esp + 20u), y1);
+            wr32(gptr(g_esp + 24u), c1);
+            wr32(gptr(g_esp + 28u), flags);
+            g_ecx = self_va;
+            f();
+        }
+    }
+}
+
+void __wrap_sub_0040DB10(void) {
+    const uint8_t *sp = gptr(g_esp);
+    ot_line_pkt_0040DB10_core(g_ecx, rd32(sp + 4), rd32(sp + 8));
+    g_esp += 12u;
+}
+
+/* ---- OT Untextured Gouraud Quad POLY_G4 (0x0040BEB0): thiscall, ret 8 ---- */
+static inline void ot_g4_0040BEB0_core(uint32_t self_va, uint32_t pkt_va, uint32_t tpage) {
+    uint8_t *self = gptr(self_va);
+    const uint8_t *pkt = gptr(pkt_va);
+    float sx, sy;
+    memcpy(&sx, self + 0x84D4, 4);
+    memcpy(&sy, self + 0x84D8, 4);
+
+    float x0 = (float)(int32_t)rds16(pkt + 0x08) * sx;
+    float y0 = (float)(int32_t)rds16(pkt + 0x0A) * sy;
+    float x1 = (float)(int32_t)rds16(pkt + 0x10) * sx;
+    float y1 = (float)(int32_t)rds16(pkt + 0x12) * sy;
+    float x2 = (float)(int32_t)rds16(pkt + 0x18) * sx;
+    float y2 = (float)(int32_t)rds16(pkt + 0x1A) * sy;
+    float x3 = (float)(int32_t)rds16(pkt + 0x20) * sx;
+    float y3 = (float)(int32_t)rds16(pkt + 0x22) * sy;
+
+    memcpy(self + 0x82CC, &x0, 4); memcpy(self + 0x82D0, &y0, 4);
+    memcpy(self + 0x82E4, &x1, 4); memcpy(self + 0x82E8, &y1, 4);
+    memcpy(self + 0x82FC, &x2, 4); memcpy(self + 0x8300, &y2, 4);
+    memcpy(self + 0x8314, &x3, 4); memcpy(self + 0x8318, &y3, 4);
+
+    uint32_t flags = 0u, alpha = 0xFF000000u;
+    if (pkt[7] & 2u) {
+        switch ((tpage >> 5) & 3u) {
+        case 1u: flags = 0x20u; break;
+        case 2u: flags = 0x30u; break;
+        case 3u: flags = 0x20u; alpha = 0x40000000u; break;
+        default: alpha = 0x80000000u; break;
+        }
+    }
+
+    wr32(self + 0x82DC, alpha | ((uint32_t)pkt[4]  << 16) | ((uint32_t)pkt[5]  << 8) | (uint32_t)pkt[6]);
+    wr32(self + 0x82F4, alpha | ((uint32_t)pkt[12] << 16) | ((uint32_t)pkt[13] << 8) | (uint32_t)pkt[14]);
+    wr32(self + 0x830C, alpha | ((uint32_t)pkt[20] << 16) | ((uint32_t)pkt[21] << 8) | (uint32_t)pkt[22]);
+    wr32(self + 0x8324, alpha | ((uint32_t)pkt[28] << 16) | ((uint32_t)pkt[29] << 8) | (uint32_t)pkt[30]);
+
+    d3d_stage_untex_004126E0_core(self_va + 0x84u, self_va + 0x82CCu, 4, flags);
+}
+
+void __wrap_sub_0040BEB0(void) {
+    const uint8_t *sp = gptr(g_esp);
+    ot_g4_0040BEB0_core(g_ecx, rd32(sp + 4), rd32(sp + 8));
+    g_esp += 12u;
+}
+
+/* ---- OT Untextured Rectangle TILE (0x0040D080): thiscall, ret 8 ---- */
+static inline void ot_tile_0040D080_core(uint32_t self_va, uint32_t pkt_va, uint32_t tpage) {
+    uint8_t *self = gptr(self_va);
+    const uint8_t *pkt = gptr(pkt_va);
+    float sx, sy;
+    memcpy(&sx, self + 0x84D4, 4);
+    memcpy(&sy, self + 0x84D8, 4);
+
+    int32_t px = (int32_t)rds16(pkt + 0x08);
+    int32_t py = (int32_t)rds16(pkt + 0x0A);
+    int32_t pw = (int32_t)rds16(pkt + 0x0C);
+    int32_t ph = (int32_t)rds16(pkt + 0x0E);
+
+    float x0 = floorf((float)px * sx);
+    float y1 = floorf((float)(ph + py) * sy + 0.5f);
+    float y0 = floorf((float)py * sy);
+    float x1 = floorf((float)(pw + px) * sx + 0.5f);
+
+    memcpy(self + 0x82CC, &x0, 4); memcpy(self + 0x82D0, &y1, 4);
+    memcpy(self + 0x82E4, &x0, 4); memcpy(self + 0x82E8, &y0, 4);
+    memcpy(self + 0x82FC, &x1, 4); memcpy(self + 0x8300, &y1, 4);
+    memcpy(self + 0x8314, &x1, 4); memcpy(self + 0x8318, &y0, 4);
+
+    uint32_t flags = 0u, alpha = 0xFF000000u;
+    if (pkt[7] & 2u) {
+        switch ((tpage >> 5) & 3u) {
+        case 1u: flags = 0x20u; break;
+        case 2u: flags = 0x30u; break;
+        case 3u: flags = 0x20u; alpha = 0x40000000u; break;
+        default: alpha = 0x80000000u; break;
+        }
+    }
+
+    uint32_t c = alpha | ((uint32_t)pkt[4] << 16) | ((uint32_t)pkt[5] << 8) | (uint32_t)pkt[6];
+    wr32(self + 0x82DC, c);
+    wr32(self + 0x82F4, c);
+    wr32(self + 0x830C, c);
+    wr32(self + 0x8324, c);
+
+    d3d_stage_untex_004126E0_core(self_va + 0x84u, self_va + 0x82CCu, 4, flags);
+}
+
+void __wrap_sub_0040D080(void) {
+    const uint8_t *sp = gptr(g_esp);
+    ot_tile_0040D080_core(g_ecx, rd32(sp + 4), rd32(sp + 8));
+    g_esp += 12u;
+}
 
 static inline void call_this0(uint32_t fn_va, uint32_t this_va) {
     recomp_func_t f = recomp_resolve(fn_va);
@@ -2248,6 +3328,8 @@ static void ot_bg_pkt_0040E4B0_core(uint32_t self_va, uint32_t pkt_va);
 static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va);
 
 void __wrap_sub_0040B710(void) {
+    uint32_t saved_cur_func = g_cur_func;
+    g_cur_func = 0x0040B710u;
     uint32_t self_va = g_ecx;
     uint8_t *self    = gptr(self_va);
     wr32(self + 0x10CC08, 1u);
@@ -2267,13 +3349,14 @@ void __wrap_sub_0040B710(void) {
         wr32(cb + 8, base);
         wr32(cb + 12, base);
         wr32(self + 0x10CC08, 0u);
+        g_cur_func = saved_cur_func;
         g_esp += 4u;
         return;
     }
 
     uint32_t d3ddev_va = rd32(gptr(dev_ctx_va + 0xE4u));
 
-    g_esp -= 4u; wr32(gptr(g_esp), RECOMP_RETADDR); g_ecx = self_va + 0x84DCu; sub_0040F160();
+    ot_age_0040F160_core(self_va + 0x84DCu);
     g_esp -= 4u; wr32(gptr(g_esp), RECOMP_RETADDR); g_ecx = self_va;           sub_0040B1A0();
 
     /* d3ddev->BeginScene() (vtable[+0x68], stdcall 1 arg) */
@@ -2297,6 +3380,7 @@ void __wrap_sub_0040B710(void) {
         wr32(gptr(g_esp + 4u), rd32(gptr(dev_ctx_va + 0xF4u)));
         g_ecx = self_va + 0x84u;
         sub_00412650();
+        g_cur_func = 0x0040B710u;
 
         if (g_eax != 0u) {
             if (rd32(self + 0x68) != 0u) {
@@ -2307,23 +3391,20 @@ void __wrap_sub_0040B710(void) {
                 wr32(self + 0x82AC, col);
                 wr32(self + 0x8294, col);
                 wr32(self + 0x827C, col);
-                g_esp -= 16u;
-                wr32(gptr(g_esp + 0u), RECOMP_RETADDR);
-                wr32(gptr(g_esp + 4u), self_va + 0x826Cu);
-                wr32(gptr(g_esp + 8u), 4u);
-                wr32(gptr(g_esp + 12u), 0u);
-                g_ecx = self_va + 0x84u;
-                sub_004126E0();
+                d3d_stage_untex_004126E0_core(self_va + 0x84u, self_va + 0x826Cu, 4, 0u);
             }
 
             /* Rewind command buffer & walk every OT packet natively */
             wr32(cb + 12, rd32(cb));
             uint32_t tpage = 0u;
             vtbl = rd32(self);
+            uint32_t fn_g4   = rd32(gptr(vtbl + 0x134u));
             uint32_t fn_ft4  = rd32(gptr(vtbl + 0x13Cu));
             uint32_t fn_gt3  = rd32(gptr(vtbl + 0x140u));
             uint32_t fn_gt4  = rd32(gptr(vtbl + 0x144u));
             uint32_t fn_sprt = rd32(gptr(vtbl + 0x148u));
+            uint32_t fn_tile = rd32(gptr(vtbl + 0x14Cu));
+            uint32_t fn_line = rd32(gptr(vtbl + 0x154u));
 
             for (;;) {
                 uint32_t cur = rd32(cb + 12);
@@ -2381,14 +3462,29 @@ void __wrap_sub_0040B710(void) {
                     break;
                 case 0x28u: call_this2(rd32(gptr(vtbl + 0x12Cu)), self_va, pkt_va, tpage); break;
                 case 0x30u: call_this2(rd32(gptr(vtbl + 0x130u)), self_va, pkt_va, tpage); break;
-                case 0x38u: call_this2(rd32(gptr(vtbl + 0x134u)), self_va, pkt_va, tpage); break;
+                case 0x38u:
+                    if (__builtin_expect(fn_g4 == 0x0040BEB0u, 1))
+                        ot_g4_0040BEB0_core(self_va, pkt_va, tpage);
+                    else
+                        call_this2(fn_g4, self_va, pkt_va, tpage);
+                    break;
                 case 0x40u: call_this2(rd32(gptr(vtbl + 0x150u)), self_va, pkt_va, tpage); break;
                 case 0x48u:
                 case 0x4Cu: call_this2(rd32(gptr(vtbl + 0x158u)), self_va, pkt_va, tpage); break;
-                case 0x50u: call_this2(rd32(gptr(vtbl + 0x154u)), self_va, pkt_va, tpage); break;
+                case 0x50u:
+                    if (__builtin_expect(fn_line == 0x0040DB10u, 1))
+                        ot_line_pkt_0040DB10_core(self_va, pkt_va, tpage);
+                    else
+                        call_this2(fn_line, self_va, pkt_va, tpage);
+                    break;
                 case 0x58u:
                 case 0x5Cu: call_this2(rd32(gptr(vtbl + 0x15Cu)), self_va, pkt_va, tpage); break;
-                case 0x60u: call_this2(rd32(gptr(vtbl + 0x14Cu)), self_va, pkt_va, tpage); break;
+                case 0x60u:
+                    if (__builtin_expect(fn_tile == 0x0040D080u, 1))
+                        ot_tile_0040D080_core(self_va, pkt_va, tpage);
+                    else
+                        call_this2(fn_tile, self_va, pkt_va, tpage);
+                    break;
                 case 0x80u: break;
                 default:
                     if (cmd == 0xE1u) tpage = rd32(pkt + 4) & 0x9FFu;
@@ -2397,6 +3493,7 @@ void __wrap_sub_0040B710(void) {
             }
 
             g_esp -= 4u; wr32(gptr(g_esp), RECOMP_RETADDR); g_ecx = self_va + 0x84u; sub_00412690();
+            g_cur_func = 0x0040B710u;
             if (g_eax == 0u) err = 1;
         } else {
             err = 1;
@@ -2406,6 +3503,7 @@ void __wrap_sub_0040B710(void) {
         wr32(cb + 8, base);
         wr32(cb + 12, base);
         wr32(self + 0x10CC08, 0u);
+        g_cur_func = saved_cur_func;
         g_esp += 4u;
         return;
     } else {
@@ -2423,6 +3521,7 @@ void __wrap_sub_0040B710(void) {
         wr32(gptr(g_esp + 4u), 0u);
         g_ecx = dev_ctx_va;
         sub_00410D40();
+        g_cur_func = 0x0040B710u;
         if (g_eax == 0u) err = 1;
     }
     wr32(self + 0x10CC08, 0u);
@@ -2430,6 +3529,7 @@ void __wrap_sub_0040B710(void) {
         vtbl = rd32(self);
         call_this0(rd32(gptr(vtbl + 0x110u)), self_va);
     }
+    g_cur_func = saved_cur_func;
     g_esp += 4u;
 }
 
@@ -3055,11 +4155,11 @@ void __wrap_sub_0040B1A0(void) {
     g_esp += 4u;
 }
 
-/* ---- Room Background JPEG Decoder (0x004FAD80): libjpeg-turbo + NEON + 12-Slot LRU Cache ---- */
+/* ---- Room Background JPEG Decoder (0x004FAD80): libjpeg-turbo + NEON + 28-Slot LRU Cache ---- */
 extern void __real_sub_004FAD80(void);
 extern void sub_004FB0D0(void);
 
-#define JPG_LRU_SLOTS 12
+#define JPG_LRU_SLOTS 28
 typedef struct {
     uint64_t hash;
     uint32_t src_len, w, h;
@@ -3406,6 +4506,7 @@ static void ot_bg_load_fallback(uint32_t self_va, uint32_t pkt_va) {
 }
 
 static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
+    uint32_t saved_cur = g_cur_func;
     uint8_t *self = gptr(self_va);
     uint32_t mgr_va = self_va + 0x84DCu;
     uint32_t fname_va = rd32(gptr(pkt_va + 8u));
@@ -3440,18 +4541,20 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
         /* 3. Cache miss: read raw compressed JPEG via VFS into temporary guest buffer */
         uint32_t ctx_va = rd32(self + 4);
         uint32_t vfs_va = ctx_va ? rd32(gptr(ctx_va + 0x24u)) : 0u;
-        if (!vfs_va) { ot_bg_load_fallback(self_va, pkt_va); return; }
+        if (!vfs_va) { ot_bg_load_fallback(self_va, pkt_va); g_cur_func = saved_cur; return; }
         uint32_t vtbl = rd32(gptr(vfs_va));
 
         call_this3(rd32(gptr(vtbl + 0x20u)), vfs_va, fname_va, 0u, 0u);
         int32_t fd = (int32_t)g_eax;
-        if (fd == -1) { ot_bg_load_fallback(self_va, pkt_va); return; }
+        if (fd == -1) { ot_bg_load_fallback(self_va, pkt_va); g_cur_func = saved_cur; return; }
 
         call_this3(rd32(gptr(vtbl + 0x30u)), vfs_va, (uint32_t)fd, 0u, 2u);
         int32_t fsize = (int32_t)g_eax;
         if (fsize < 32 || fsize > 1024 * 1024) {
             call_this1(rd32(gptr(vtbl + 0x24u)), vfs_va, (uint32_t)fd);
+            g_cur_func = 0x0040E7C0u;
             ot_bg_load_fallback(self_va, pkt_va);
+            g_cur_func = saved_cur;
             return;
         }
 
@@ -3462,10 +4565,13 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
         g_ecx = ctx_va;
         sub_00413D10();
         g_esp = saved_esp;
+        g_cur_func = 0x0040E7C0u;
         uint32_t buf_va = g_eax;
         if (!buf_va) {
             call_this1(rd32(gptr(vtbl + 0x24u)), vfs_va, (uint32_t)fd);
+            g_cur_func = 0x0040E7C0u;
             ot_bg_load_fallback(self_va, pkt_va);
+            g_cur_func = saved_cur;
             return;
         }
 
@@ -3473,6 +4579,9 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
         call_this3(rd32(gptr(vtbl + 0x28u)), vfs_va, (uint32_t)fd, buf_va, (uint32_t)fsize);
         int32_t nread = (int32_t)g_eax;
         call_this1(rd32(gptr(vtbl + 0x24u)), vfs_va, (uint32_t)fd);
+        /* Restore g_cur_func immediately after VFS::Close (0x00414BD0) so subsequent
+         * JPEG decode / NEON conversion / atlas copy is attributed to 0x0040E7C0. */
+        g_cur_func = 0x0040E7C0u;
 
         if (nread != fsize) {
             g_esp -= 8u;
@@ -3481,7 +4590,9 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
             g_ecx = ctx_va;
             sub_00413D70();
             g_esp = saved_esp;
+            g_cur_func = 0x0040E7C0u;
             ot_bg_load_fallback(self_va, pkt_va);
+            g_cur_func = saved_cur;
             return;
         }
 
@@ -3501,7 +4612,9 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
             g_ecx = ctx_va;
             sub_00413D70();
             g_esp = saved_esp;
+            g_cur_func = 0x0040E7C0u;
             ot_bg_load_fallback(self_va, pkt_va);
+            g_cur_func = saved_cur;
             return;
         }
 
@@ -3537,7 +4650,9 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
                 g_ecx = ctx_va;
                 sub_00413D70();
                 g_esp = saved_esp;
+                g_cur_func = 0x0040E7C0u;
                 ot_bg_load_fallback(self_va, pkt_va);
+                g_cur_func = saved_cur;
                 return;
             }
             if (npix > victim->cap_px) {
@@ -3550,7 +4665,9 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
                     g_ecx = ctx_va;
                     sub_00413D70();
                     g_esp = saved_esp;
+                    g_cur_func = 0x0040E7C0u;
                     ot_bg_load_fallback(self_va, pkt_va);
+                    g_cur_func = saved_cur;
                     return;
                 }
                 victim->px = np;
@@ -3580,6 +4697,7 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
         g_ecx = ctx_va;
         sub_00413D70();
         g_esp = saved_esp;
+        g_cur_func = 0x0040E7C0u;
     }
 
     hit->last_used = ++g_jpg_tick;
@@ -3593,9 +4711,11 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
     g_ecx = mgr_va;
     sub_0040F770();
     g_esp = saved_esp;
+    g_cur_func = 0x0040E7C0u;
     uint32_t slot_va = g_eax;
     if (!slot_va) {
         pthread_mutex_unlock(&g_jpg_mu);
+        g_cur_func = saved_cur;
         return;
     }
 
@@ -3617,6 +4737,7 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
             g_ecx = mgr_va;
             sub_0040F370();
             g_esp = saved_esp;
+            g_cur_func = 0x0040E7C0u;
             int32_t page = (int32_t)g_eax;
             if (page == -1) {
                 g_esp -= 8u;
@@ -3626,6 +4747,7 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
                 sub_0040F200();
                 g_esp = saved_esp;
                 pthread_mutex_unlock(&g_jpg_mu);
+                g_cur_func = saved_cur;
                 return;
             }
 
@@ -3682,6 +4804,7 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
                 g_ecx = self_va;
                 sub_0040ED50();
                 g_esp = saved_esp;
+                g_cur_func = 0x0040E7C0u;
 
                 g_esp -= 12u;
                 wr32(gptr(g_esp + 0u), RECOMP_RETADDR);
@@ -3690,6 +4813,7 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
                 g_ecx = atlas_va;
                 sub_00411F90();
                 g_esp = saved_esp;
+                g_cur_func = 0x0040E7C0u;
             }
 
             /* Register tile in LRU & slot page list (FUN_0040f190 + FUN_0040f9a0) */
@@ -3702,6 +4826,7 @@ static void ot_bg_load_0040E7C0_core(uint32_t self_va, uint32_t pkt_va) {
     }
 
     pthread_mutex_unlock(&g_jpg_mu);
+    g_cur_func = saved_cur;
 }
 
 void __wrap_sub_0040E7C0(void) {
@@ -4032,4 +5157,11 @@ void __wrap_sub_00422310(void) {
 
     g_esp = saved_esp + 16u;
     g_eax = done;
+}
+
+/* ---- Bio3 PC Frameskipper Disable (0x005071B0): cdecl, 1 arg ---- */
+extern void __real_sub_005071B0(void);
+void __wrap_sub_005071B0(void) {
+    wr32(gptr(g_esp + 4u), 0u);
+    __real_sub_005071B0();
 }

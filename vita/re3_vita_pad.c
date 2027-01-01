@@ -9,14 +9,15 @@
  *   Cross  (X)           Space   (VK 20)           Action / Shoot / Confirm
  *   Circle (O)           Z       (VK 5A)           Run / Cancel / Dodge
  *   Square ([])          V       (VK 56)           Key6 (Secondary / Reload)
- *   Triangle (/\)        Z       (VK 5A)           Run / Cancel (alt)
+ *   Triangle (/\)        X       (VK 58)           Status / Inventory / Skip
  *   L Trigger / L2       B       (VK 42)           Aim Target Switch (L1)
  *   R Trigger / R2       S       (VK 53)           Ready Weapon / Aim (R1)
  *   Select               M       (VK 4D)           Map
- *   Start                X       (VK 58)           Status / Inventory / Skip
+ *   Start                -       (Vita menu)       Game Menu (Resume / Title / Aspect / Cheats)
  *   Right Stick / R3     Q       (VK 51)           Options / Pause
  *
  *   Select + L (press)   Cycle aspect ratio: Fullscreen (16:9) -> 4:3 -> Zoom
+ *   Select + R (press)   Toggle Cheat Menu (pause overlay)
  *
  * RE3_PADMAP in ux0:data/re3/re3.env overrides the mapping (up to 16 hex VKs):
  *   Cross,Circle,Square,Triangle,L,R,Select,Start,L3,R3,L2,R2,Up,Down,Left,Right
@@ -24,12 +25,16 @@
 #ifndef RE3_VITA_ENABLE_LOG
 #define RE3_VITA_ENABLE_LOG 0
 #endif
+#ifndef RE3_VITA_ENABLE_DIAG_LOG
+#define RE3_VITA_ENABLE_DIAG_LOG RE3_VITA_ENABLE_LOG
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <psp2/ctrl.h>
 #include "win32hle.h"
+#include "re3_cheats.h"
 
 enum {
     B_CROSS, B_CIRCLE, B_SQUARE, B_TRIANGLE,
@@ -51,11 +56,11 @@ static uint8_t g_map[B_N] = {
     [B_CROSS]    = 0x20, /* Space: Action / Confirm / Shoot */
     [B_CIRCLE]   = 0x5A, /* Z: Run / Cancel */
     [B_SQUARE]   = 0x56, /* V: Key6 */
-    [B_TRIANGLE] = 0x5A, /* Z: Run / Cancel (alt) */
+    [B_TRIANGLE] = 0x58, /* X: Status / Inventory / Skip */
     [B_L]        = 0x42, /* B: Aim target switch */
     [B_R]        = 0x53, /* S: Aim / Ready weapon */
     [B_SELECT]   = 0x4D, /* M: Map */
-    [B_START]    = 0x58, /* X: Inventory / Status */
+    [B_START]    = 0x00, /* Vita Game Menu (default) */
     [B_L3]       = 0x00,
     [B_R3]       = 0x51, /* Q: Pause / Options */
     [B_L2]       = 0x42, /* B */
@@ -70,6 +75,11 @@ static uint8_t g_down[256];
 static int g_trace;
 static int g_aspect_mode = 0; /* 0: 4:3 (default), 1: stretch (16:9), 2: zoom */
 static int g_aspect_combo_held;
+static int g_cheat_combo_held;
+static int g_cheat_pending;
+static int g_game_menu_held;
+static int g_game_menu_pending;
+static uint32_t g_wait_release_mask;
 static int g_use_ext2;
 
 extern void vita_present_set_aspect(int fit);
@@ -85,6 +95,8 @@ void re3_vita_pad_set_aspect(int fit) {
 }
 
 static void vita_pad_poll(void) {
+    re3_cheats_tick();
+
     SceCtrlData pad;
     memset(&pad, 0, sizeof pad);
     int rc = g_use_ext2 ? sceCtrlPeekBufferPositiveExt2(0, &pad, 1)
@@ -97,11 +109,64 @@ static void vita_pad_poll(void) {
      * SCE_CTRL_LTRIGGER/RTRIGGER; on standard sampling, L/R arrive in
      * SCE_CTRL_LTRIGGER/RTRIGGER. Handle both cleanly. */
     uint32_t l_mask = g_use_ext2 ? (SCE_CTRL_L1 | SCE_CTRL_LTRIGGER) : SCE_CTRL_LTRIGGER;
+    uint32_t r_mask = g_use_ext2 ? (SCE_CTRL_R1 | SCE_CTRL_RTRIGGER) : SCE_CTRL_RTRIGGER;
+
+    if (g_wait_release_mask) {
+        g_wait_release_mask &= btn;
+        btn &= ~g_wait_release_mask;
+    }
+
+    int cheat_combo = (btn & SCE_CTRL_SELECT) && (btn & r_mask);
+    if (cheat_combo && !g_cheat_combo_held) {
+        g_cheat_pending = 1;
+    }
+    g_cheat_combo_held = cheat_combo;
+    if (cheat_combo || g_cheat_pending) {
+        btn &= ~(SCE_CTRL_SELECT | r_mask);
+    }
+
+    if (g_cheat_pending && vita_present_can_pause_cheat()) {
+        g_cheat_pending = 0;
+        for (int vk = 1; vk < 256; vk++) {
+            if (!g_down[vk]) continue;
+            g_down[vk] = 0;
+            hle_input_key(0, (uint32_t)vk, scan_of_vk((uint8_t)vk));
+        }
+        re3_cheats_menu_run(g_use_ext2);
+        g_cheat_combo_held = 1;
+        g_wait_release_mask = SCE_CTRL_SELECT | r_mask | SCE_CTRL_CROSS | SCE_CTRL_CIRCLE;
+        return;
+    }
+
+    if (g_map[B_START] == 0) {
+        int start_btn = (btn & SCE_CTRL_START) != 0;
+        if (start_btn && !g_game_menu_held) {
+            g_game_menu_pending = 1;
+        }
+        g_game_menu_held = start_btn;
+        if (start_btn || g_game_menu_pending) {
+            btn &= ~SCE_CTRL_START;
+        }
+        if (g_game_menu_pending && vita_present_can_pause_cheat()) {
+            g_game_menu_pending = 0;
+            for (int vk = 1; vk < 256; vk++) {
+                if (!g_down[vk]) continue;
+                g_down[vk] = 0;
+                hle_input_key(0, (uint32_t)vk, scan_of_vk((uint8_t)vk));
+            }
+            re3_game_menu_run(g_use_ext2, &g_aspect_mode);
+            g_game_menu_held = 1;
+            g_wait_release_mask = SCE_CTRL_START | SCE_CTRL_SELECT |
+                                  SCE_CTRL_CROSS | SCE_CTRL_CIRCLE | SCE_CTRL_TRIANGLE;
+            return;
+        }
+    }
+
     int combo = (btn & SCE_CTRL_SELECT) && (btn & l_mask);
     if (combo && !g_aspect_combo_held) {
         g_aspect_mode = (g_aspect_mode == 0) ? 1 : (g_aspect_mode == 1) ? 2 : 0;
         vita_present_set_aspect(g_aspect_mode);
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
         fprintf(stderr, "[pad] aspect mode -> %s\n",
                 g_aspect_mode == 0 ? "4:3" : g_aspect_mode == 2 ? "zoom" : "stretch");
         fflush(stderr);
@@ -155,7 +220,7 @@ static void vita_pad_poll(void) {
         if (want[vk] == g_down[vk]) continue;
         g_down[vk] = want[vk];
         hle_input_key(want[vk], (uint32_t)vk, scan_of_vk((uint8_t)vk));
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
         if (g_trace) fprintf(stderr, "[pad] vk %02X %s\n", vk, want[vk] ? "down" : "up");
 #endif
     }
@@ -178,8 +243,9 @@ void re3_vita_pad_init(void) {
     SceCtrlData probe;
     g_use_ext2 = (sceCtrlPeekBufferPositiveExt2(0, &probe, 1) >= 0);
 
+    re3_cheats_init();
     hle_screen_poll_hook = vita_pad_poll;
-#if RE3_VITA_ENABLE_LOG
+#if RE3_VITA_ENABLE_DIAG_LOG
     fprintf(stderr, "[pad] PS Vita controller initialized (ext2=%d)\n", g_use_ext2);
 #endif
 }
